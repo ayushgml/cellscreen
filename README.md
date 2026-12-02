@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" width="112" alt="CellScreen logo">
+  <img src="https://raw.githubusercontent.com/ayushgml/cellscreen/main/assets/logo.svg" width="112" alt="CellScreen logo">
 </p>
 
 <h1 align="center">CellScreen</h1>
@@ -11,7 +11,8 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-2F5BD3"></a>
+  <a href="https://pypi.org/project/cellscreen/"><img alt="PyPI" src="https://img.shields.io/pypi/v/cellscreen?color=2F5BD3"></a>
+  <a href="https://github.com/ayushgml/cellscreen/blob/main/LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-2F5BD3"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-2F5BD3">
   <img alt="Backends: MLX and vLLM" src="https://img.shields.io/badge/backends-MLX%20%7C%20vLLM-7A8AA0">
 </p>
@@ -22,7 +23,7 @@ one, decodes the answer into predicted expression and log-fold changes for every
 writes everything to a folder you can resume, share or open as an interactive report.
 
 <p align="center">
-  <img src="assets/report-preview.png" width="860" alt="CellScreen report for a four-drug pilot screen: summary figures, a rank-salience plot, top up- and down-regulated genes, and a cross-perturbation heatmap">
+  <img src="https://raw.githubusercontent.com/ayushgml/cellscreen/main/assets/report-preview.png" width="860" alt="CellScreen report for a four-drug pilot screen: summary figures, a rank-salience plot, top up- and down-regulated genes, and a cross-perturbation heatmap">
 </p>
 
 ## Features
@@ -38,33 +39,44 @@ writes everything to a folder you can resume, share or open as an interactive re
   switch coding agents, and `cellscreen run` picks up where it stopped.
 - **An offline report.** One self-contained HTML file with a rank-salience plot, a
   cross-perturbation heatmap, a sortable table and CSV and JSON export.
-- **Agent skills included.** Claude Code, Codex and Antigravity can run and resume screens for
-  you.
+- **Agent skills included.** Run `cellscreen install-skills` to install bundled skills for
+  Claude Code, Codex and Antigravity without cloning the repo.
 
-## Quick start
+## Install
 
 ```bash
-git clone https://github.com/ayushgml/cellscreen.git
-cd cellscreen
-uv sync --extra dev
+# uv (recommended)
+uv tool install cellscreen
+
+# pip
+pip install cellscreen
+
+# Homebrew (macOS)
+brew install ayushgml/tap/cellscreen
 ```
 
-Try the whole flow in seconds with the mock backend, which needs no model download:
+Or try it immediately with zero setup using the bundled mock backend and example panel:
 
 ```bash
-uv run cellscreen serve --mock --port 8410 &
-uv run cellscreen init runs/demo --from examples/tahoe_drugs.json
-uv run cellscreen run runs/demo
+cellscreen serve --mock --port 8410 &
+cellscreen init runs/demo --example tahoe
+cellscreen run runs/demo
 open runs/demo/report.html
+```
+
+Install the bundled coding-agent skills (Claude Code, Codex, Antigravity) globally:
+
+```bash
+cellscreen install-skills
 ```
 
 ### On an Apple Silicon Mac
 
 ```bash
-uv run cellscreen quantize --output models/cellgemma-e4b-q8 --recipe ple_q8   # once, 15.6 GB download
-uv run cellscreen serve --model models/cellgemma-e4b-q8 --port 8410
-uv run cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
-uv run cellscreen run runs/tahoe-pilot
+cellscreen quantize --output models/cellgemma-e4b-q8 --recipe ple_q8   # once, 15.6 GB download
+cellscreen serve --model models/cellgemma-e4b-q8 --port 8410
+cellscreen init runs/tahoe-pilot --example tahoe
+cellscreen run runs/tahoe-pilot
 open runs/tahoe-pilot/report.html
 ```
 
@@ -73,15 +85,15 @@ Use `--recipe ple_bf16` instead if your Mac has 24 GB or more.
 ### On an NVIDIA GPU
 
 ```bash
-pip install vllm && pip install -e .
+pip install vllm cellscreen
 vllm serve google/cellgemma-e4b --served-model-name google/cellgemma-e4b \
   --max-model-len 12992 --max-num-seqs 4 --max-num-batched-tokens 4096 \
   --gpu-memory-utilization 0.95 --enforce-eager --port 8410
-cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
+cellscreen init runs/tahoe-pilot --example tahoe
 cellscreen run runs/tahoe-pilot --concurrency 2
 ```
 
-These flags fit a 24 GB L4. The [guide](docs/guide.md#run-on-an-nvidia-gpu-with-vllm)
+These flags fit a 24 GB L4. The [guide](https://github.com/ayushgml/cellscreen/blob/main/docs/guide.md#run-on-an-nvidia-gpu-with-vllm)
 explains them and shows how to run on Google Colab without opening a browser.
 
 ## Measured performance
@@ -99,10 +111,10 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 
 ## Documentation
 
-- [Guide](docs/guide.md): installing, choosing hardware, writing screens, reading results,
-  troubleshooting
-- [Perturbation schemas and decoders](.agents/skills/cellscreen/references/reference.md)
-- [Agent contract](AGENTS.md): how coding agents should work with run folders
+- [Guide](https://github.com/ayushgml/cellscreen/blob/main/docs/guide.md): installing, choosing hardware, writing screens, reading results, troubleshooting
+- [Perturbation schemas and decoders](https://github.com/ayushgml/cellscreen/blob/main/.agents/skills/cellscreen/references/reference.md)
+- [Agent contract](https://github.com/ayushgml/cellscreen/blob/main/AGENTS.md): how coding agents should work with run folders
+- [Changelog](https://github.com/ayushgml/cellscreen/blob/main/CHANGELOG.md)
 
 ## Commands
 
@@ -112,15 +124,20 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 | `cellscreen serve` | Start the local MLX server (`--mock` for a model-free dry run) |
 | `cellscreen health` | Check a local MLX or vLLM server and its status |
 | `cellscreen list-decoders` | List the 13 Stage-2 decoders |
-| `cellscreen init` | Create a run folder from a screen JSON |
+| `cellscreen examples` | List or inspect bundled example screen JSONs (`tahoe`, `k562`) |
+| `cellscreen init` | Create a run folder from `--from <file>` or `--example <name>` |
 | `cellscreen run` | Run or resume pending perturbations and refresh the report |
 | `cellscreen status` | Show progress and top genes from disk |
 | `cellscreen report` | Rebuild `report.html` |
 | `cellscreen handoff` | Write a short summary for another agent |
+| `cellscreen install-skills` | Install bundled skills for Claude Code, Codex, and Antigravity |
 
 ## Development
 
 ```bash
+git clone https://github.com/ayushgml/cellscreen.git
+cd cellscreen
+uv sync --extra dev
 uv run pytest
 uv run ruff check src tests
 ```
@@ -129,7 +146,7 @@ Contributions are welcome. Open an issue to discuss larger changes first.
 
 ## License and attribution
 
-CellScreen is licensed under the [Apache License 2.0](LICENSE). It downloads CellGemma E4B and
+CellScreen is licensed under the [Apache License 2.0](https://github.com/ayushgml/cellscreen/blob/main/LICENSE). It downloads CellGemma E4B and
 its decoders from [`google/cellgemma-e4b`](https://huggingface.co/google/cellgemma-e4b), which
 Google publishes under Apache 2.0; no model weights are included in this repository.
 CellScreen is an independent project, not affiliated with or endorsed by Google or Google

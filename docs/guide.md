@@ -23,21 +23,36 @@ is the same either way.
 
 ## Install
 
+Install the published package:
+
+```bash
+# uv (recommended)
+uv tool install cellscreen
+
+# pip
+pip install cellscreen
+
+# Homebrew (macOS)
+brew install ayushgml/tap/cellscreen
+```
+
+Or install from a local git checkout for development:
+
 ```bash
 git clone https://github.com/ayushgml/cellscreen.git
 cd cellscreen
 uv sync --extra dev
 ```
 
-On macOS this installs MLX. On Linux MLX is skipped, and you point CellScreen at a vLLM server
-instead.
+On Apple Silicon macOS (`arm64`) this installs MLX automatically. On Linux or Intel Macs, MLX
+is skipped and you point CellScreen at a vLLM server instead.
 
 Check the pipeline without downloading the model:
 
 ```bash
-uv run cellscreen serve --mock --port 8410 &
-uv run cellscreen init runs/demo --from examples/tahoe_drugs.json
-uv run cellscreen run runs/demo
+cellscreen serve --mock --port 8410 &
+cellscreen init runs/demo --example tahoe
+cellscreen run runs/demo
 open runs/demo/report.html
 ```
 
@@ -234,9 +249,10 @@ CellScreen ships skills that teach Claude Code, Codex and Antigravity the comman
 - `.claude/skills/cellscreen/` for Claude Code
 - `.agents/skills/cellscreen/` for Codex and Antigravity
 
-They work inside this repo automatically. To use them in any folder, run
-`./scripts/install_skills.sh`, which links them into each agent's global skills folder
-(respecting `CLAUDE_CONFIG_DIR` and `CODEX_HOME`).
+They work inside this repo automatically. When installed via PyPI, `uv tool`, or Homebrew, run
+`cellscreen install-skills` to copy the bundled skills into each agent's global skills folder
+(respecting `CLAUDE_CONFIG_DIR` and `CODEX_HOME`). Inside a git checkout, you can also symlink
+them with `./scripts/install_skills.sh`.
 
 ## Troubleshooting
 

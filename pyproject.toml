@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,7 +7,8 @@ name = "cellscreen"
 version = "0.1.0"
 description = "Run in silico perturbation screens with CellGemma E4B on Apple MLX or a vLLM GPU server"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 authors = [
   { name = "CellScreen Contributors" },
@@ -21,12 +22,24 @@ keywords = [
   "perturbation-screening",
   "bioinformatics",
 ]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
   "fastapi>=0.115.0",
   "httpx>=0.28.0",
   "huggingface-hub>=0.29.0",
-  "mlx>=0.25.0; sys_platform == 'darwin'",
-  "mlx-lm>=0.24.0; sys_platform == 'darwin'",
+  "mlx>=0.25.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "mlx-lm>=0.24.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "numpy>=1.26.0",
   "pydantic>=2.10.0",
   "rich>=13.9.0",
@@ -37,7 +50,9 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/ayushgml/cellscreen"
+Repository = "https://github.com/ayushgml/cellscreen"
 Documentation = "https://github.com/ayushgml/cellscreen/blob/main/docs/guide.md"
+Changelog = "https://github.com/ayushgml/cellscreen/blob/main/CHANGELOG.md"
 Issues = "https://github.com/ayushgml/cellscreen/issues"
 
 [project.optional-dependencies]
@@ -54,6 +69,26 @@ cellscreen-fan = "cellscreen.fanner:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cellscreen"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"examples" = "cellscreen/_bundled/examples"
+".agents/skills/cellscreen" = "cellscreen/_bundled/skills/agents/cellscreen"
+".claude/skills/cellscreen" = "cellscreen/_bundled/skills/claude/cellscreen"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/examples",
+  "/.agents/skills/cellscreen",
+  "/.claude/skills/cellscreen",
+  "/docs",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/NOTICE",
+  "/pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

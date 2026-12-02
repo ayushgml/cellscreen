@@ -26,6 +26,11 @@ from rich.progress import (
 from rich.table import Table
 
 from cellscreen import __version__
+from cellscreen.bundled import (
+    EXAMPLE_SPECS,
+    install_agent_skills,
+    resolve_example_path,
+)
 from cellscreen.constants import (
     DATASET_REGISTRY,
     DEFAULT_CONCURRENCY,
@@ -239,13 +244,19 @@ def health_cmd(
 @app.command("init")
 def init_cmd(
     run_dir: Path = typer.Argument(..., help="Target directory for the stateless run"),
-    spec_file: Path = typer.Option(
-        ...,
+    spec_file: Path | None = typer.Option(
+        None,
         "--from",
         "-f",
         exists=True,
         readable=True,
         help="JSON file defining perturbations (full RunManifest or list of PerturbationSpec)",
+    ),
+    example: str | None = typer.Option(
+        None,
+        "--example",
+        "-e",
+        help="Use a bundled example screen ('tahoe' or 'k562') instead of --from",
     ),
     dataset: str | None = typer.Option(None, "--dataset", "-d", help="Override decoder dataset"),
     cell_idx: int | None = typer.Option(None, "--cell-idx", help="Override control cell index"),
@@ -255,6 +266,14 @@ def init_cmd(
     overwrite: bool = typer.Option(False, "--overwrite"),
 ) -> None:
     """Initialize a self-contained stateless CellScreen run directory (manifest.json + results.jsonl)."""
+    if (spec_file is None) == (example is None):
+        raise typer.BadParameter("Specify exactly one of --from <file.json> or --example <name>.")
+    if example is not None:
+        try:
+            spec_file = resolve_example_path(example)
+        except KeyError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    assert spec_file is not None
     raw = json.loads(spec_file.read_text(encoding="utf-8"))
     if isinstance(raw, list):
         if not dataset:
@@ -442,3 +461,53 @@ def handoff_cmd(
         console.print(f"[green]Wrote handoff brief:[/green] {target}")
     else:
         typer.echo(md)
+
+
+@app.command("examples")
+def examples_cmd(
+    show: str | None = typer.Option(
+        None,
+        "--show",
+        help="Print the raw JSON of one bundled example (e.g. 'tahoe' or 'k562')",
+    ),
+) -> None:
+    """List or print bundled example perturbation screens usable with `cellscreen init --example`."""
+    if show is not None:
+        try:
+            path = resolve_example_path(show)
+        except KeyError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(path.read_text(encoding="utf-8"), nl=False)
+        return
+
+    table = Table(title="Bundled CellScreen Examples")
+    table.add_column("Name", style="bold cyan")
+    table.add_column("File", style="dim")
+    table.add_column("Description")
+    for key, (filename, desc) in EXAMPLE_SPECS.items():
+        table.add_row(key, filename, desc)
+    console.print(table)
+    console.print(
+        "Initialize directly with: [bold]cellscreen init runs/demo --example tahoe[/bold]"
+    )
+
+
+@app.command("install-skills")
+def install_skills_cmd(
+    agent: list[str] | None = typer.Option(
+        None,
+        "--agent",
+        help="Install only for specific agent(s): claude, codex, antigravity (repeatable)",
+    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing installed skill directories"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be installed without writing"),
+) -> None:
+    """Install bundled CellScreen skills for Claude Code, Codex, and Antigravity."""
+    results = install_agent_skills(agents=agent, force=force, dry_run=dry_run)
+    for res in results:
+        if res.action == "installed":
+            console.print(f"[green]Installed[/green] {res.agent} skill -> {res.destination}")
+        elif res.action == "would_install":
+            console.print(f"[cyan]Would install[/cyan] {res.agent} skill -> {res.destination}")
+        else:
+            console.print(f"[yellow]Skipped[/yellow] {res.agent} ({res.destination}): {res.note}")
