@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cellscreen"
+version = "0.1.0"
+description = "Run in silico perturbation screens with CellGemma E4B on Apple MLX or a vLLM GPU server"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+  { name = "CellScreen Contributors" },
+]
+keywords = [
+  "cellgemma",
+  "mlx",
+  "apple-silicon",
+  "single-cell",
+  "transcriptomics",
+  "perturbation-screening",
+  "bioinformatics",
+]
+dependencies = [
+  "fastapi>=0.115.0",
+  "httpx>=0.28.0",
+  "huggingface-hub>=0.29.0",
+  "mlx>=0.25.0; sys_platform == 'darwin'",
+  "mlx-lm>=0.24.0; sys_platform == 'darwin'",
+  "numpy>=1.26.0",
+  "pydantic>=2.10.0",
+  "rich>=13.9.0",
+  "safetensors>=0.5.0",
+  "typer>=0.15.0",
+  "uvicorn>=0.34.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ayushgml/cellscreen"
+Documentation = "https://github.com/ayushgml/cellscreen/blob/main/docs/guide.md"
+Issues = "https://github.com/ayushgml/cellscreen/issues"
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.25.0",
+  "ruff>=0.9.0",
+]
+
+[project.scripts]
+cellscreen = "cellscreen.cli:app"
+cellscreen-server = "cellscreen.server:main"
+cellscreen-fan = "cellscreen.fanner:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cellscreen"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint.per-file-ignores]
+"src/cellscreen/cli.py" = ["B008"]

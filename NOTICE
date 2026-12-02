@@ -1,0 +1,10 @@
+CellScreen
+Copyright 2026 CellScreen Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+CellScreen downloads and runs the CellGemma E4B model and its ExpressionDecoder
+assets (https://huggingface.co/google/cellgemma-e4b), which Google publishes
+under the Apache License, Version 2.0. Those weights are not redistributed here.
+CellScreen is an independent project and is not affiliated with or endorsed by
+Google or Google DeepMind.

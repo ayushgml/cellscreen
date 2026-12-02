@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title desc">
+  <title id="title">CellScreen</title>
+  <desc id="desc">A cell, drawn as a screening-plate well, holding a ranked waterfall of up- and down-regulated genes.</desc>
+  <!-- Cell membrane / plate well -->
+  <circle cx="128" cy="128" r="106" fill="none" stroke="#7A8AA0" stroke-width="10"/>
+  <!-- Baseline: the mean-shift prediction the model's residuals are measured from -->
+  <line x1="52" y1="128" x2="204" y2="128" stroke="#7A8AA0" stroke-width="3" stroke-linecap="round" opacity="0.55"/>
+  <!-- Ranked residual genes, strongest first, alternating +GENE / -GENE as CellGemma emits them -->
+  <g stroke-width="13" stroke-linecap="round">
+    <line x1="68"  y1="122" x2="68"  y2="58"  stroke="#D7335A"/>
+    <line x1="88"  y1="134" x2="88"  y2="188" stroke="#3D6FE0"/>
+    <line x1="108" y1="122" x2="108" y2="76"  stroke="#D7335A"/>
+    <line x1="128" y1="134" x2="128" y2="172" stroke="#3D6FE0"/>
+    <line x1="148" y1="122" x2="148" y2="92"  stroke="#D7335A"/>
+    <line x1="168" y1="134" x2="168" y2="156" stroke="#3D6FE0"/>
+    <line x1="188" y1="122" x2="188" y2="106" stroke="#D7335A"/>
+  </g>
+</svg>

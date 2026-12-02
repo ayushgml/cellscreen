@@ -1,0 +1,139 @@
+<p align="center">
+  <img src="assets/logo.svg" width="112" alt="CellScreen logo">
+</p>
+
+<h1 align="center">CellScreen</h1>
+
+<p align="center">
+  Run in silico perturbation screens with
+  <a href="https://huggingface.co/google/cellgemma-e4b">CellGemma E4B</a>
+  on your own Mac or on any NVIDIA GPU.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-2F5BD3"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-2F5BD3">
+  <img alt="Backends: MLX and vLLM" src="https://img.shields.io/badge/backends-MLX%20%7C%20vLLM-7A8AA0">
+</p>
+
+You describe a panel of perturbations in a JSON file: drugs, CRISPR knockdowns, cytokines or
+combinations of them. CellScreen asks CellGemma how a cell's transcriptome responds to each
+one, decodes the answer into predicted expression and log-fold changes for every gene, and
+writes everything to a folder you can resume, share or open as an interactive report.
+
+<p align="center">
+  <img src="assets/report-preview.png" width="860" alt="CellScreen report for a four-drug pilot screen: summary figures, a rank-salience plot, top up- and down-regulated genes, and a cross-perturbation heatmap">
+</p>
+
+## Features
+
+- **Runs where you are.** Use Apple MLX on an Apple Silicon Mac (16 GB is enough), or point
+  it at a vLLM server on an NVIDIA GPU, including a Google Colab VM driven from the terminal.
+- **Faithful to the model card.** Prompts use CellGemma's exact preamble, section order and
+  Gemma 4 turn format, and the 13 pretrained Stage-2 decoders reconstruct full expression and
+  LFC vectors in plain NumPy.
+- **Quantization that keeps the model intact.** `cellscreen quantize` compresses attention and
+  MLP weights to 4-bit but keeps Gemma 4's Per-Layer Embeddings at 8-bit or bf16.
+- **Resumable by design.** All state lives in the run folder. Stop, restart, move machines or
+  switch coding agents, and `cellscreen run` picks up where it stopped.
+- **An offline report.** One self-contained HTML file with a rank-salience plot, a
+  cross-perturbation heatmap, a sortable table and CSV and JSON export.
+- **Agent skills included.** Claude Code, Codex and Antigravity can run and resume screens for
+  you.
+
+## Quick start
+
+```bash
+git clone https://github.com/ayushgml/cellscreen.git
+cd cellscreen
+uv sync --extra dev
+```
+
+Try the whole flow in seconds with the mock backend, which needs no model download:
+
+```bash
+uv run cellscreen serve --mock --port 8410 &
+uv run cellscreen init runs/demo --from examples/tahoe_drugs.json
+uv run cellscreen run runs/demo
+open runs/demo/report.html
+```
+
+### On an Apple Silicon Mac
+
+```bash
+uv run cellscreen quantize --output models/cellgemma-e4b-q8 --recipe ple_q8   # once, 15.6 GB download
+uv run cellscreen serve --model models/cellgemma-e4b-q8 --port 8410
+uv run cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
+uv run cellscreen run runs/tahoe-pilot --timeout 1800
+open runs/tahoe-pilot/report.html
+```
+
+Use `--recipe ple_bf16` instead if your Mac has 24 GB or more.
+
+### On an NVIDIA GPU
+
+```bash
+pip install vllm && pip install -e .
+vllm serve google/cellgemma-e4b --served-model-name google/cellgemma-e4b \
+  --max-model-len 12992 --max-num-seqs 4 --max-num-batched-tokens 4096 \
+  --gpu-memory-utilization 0.95 --enforce-eager --port 8410
+cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
+cellscreen run runs/tahoe-pilot --concurrency 2 --timeout 1800
+```
+
+These flags fit a 24 GB L4. The [guide](docs/guide.md#run-on-an-nvidia-gpu-with-vllm)
+explains them and shows how to run on Google Colab without opening a browser.
+
+## Measured performance
+
+Each perturbation generates the 8,192 tokens the model card recommends.
+
+| Setup | Model | Time per perturbation | Memory |
+| --- | --- | --- | --- |
+| Apple M4, 16 GB, MLX | `ple_q8` checkpoint (5.9 GB) | about 430 s | 7.2 GB peak |
+| NVIDIA L4, 24 GB, vLLM | bf16 original | about 520 s; 4 in 17 min at concurrency 2 | 14.6 GB weights |
+
+The 8-bit Mac checkpoint tracks the full-precision model closely. For the same drug, its
+predicted log-fold changes correlate at 0.89 with the bf16 GPU run across 19,720 genes, against
+0.22 between two different drugs.
+
+## Documentation
+
+- [Guide](docs/guide.md): installing, choosing hardware, writing screens, reading results,
+  troubleshooting
+- [Perturbation schemas and decoders](.agents/skills/cellscreen/references/reference.md)
+- [Agent contract](AGENTS.md): how coding agents should work with run folders
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `cellscreen quantize` | Convert CellGemma to a PLE-safe MLX checkpoint |
+| `cellscreen serve` | Start the local MLX server (`--mock` for a model-free dry run) |
+| `cellscreen health` | Check the local server and its throughput |
+| `cellscreen list-decoders` | List the 13 Stage-2 decoders |
+| `cellscreen init` | Create a run folder from a screen JSON |
+| `cellscreen run` | Run or resume pending perturbations and refresh the report |
+| `cellscreen status` | Show progress and top genes from disk |
+| `cellscreen report` | Rebuild `report.html` |
+| `cellscreen handoff` | Write a short summary for another agent |
+
+## Development
+
+```bash
+uv run pytest
+uv run ruff check src tests
+```
+
+Contributions are welcome. Open an issue to discuss larger changes first.
+
+## License and attribution
+
+CellScreen is licensed under the [Apache License 2.0](LICENSE). It downloads CellGemma E4B and
+its decoders from [`google/cellgemma-e4b`](https://huggingface.co/google/cellgemma-e4b), which
+Google publishes under Apache 2.0; no model weights are included in this repository.
+CellScreen is an independent project, not affiliated with or endorsed by Google or Google
+DeepMind.
+
+CellGemma predictions are statistical hypotheses for research use. Validate them
+experimentally; they are not intended for clinical diagnosis or patient care.

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local model caches & run artifacts
+.cellscreen/
+models/
+runs/
+*.safetensors
+*.npz
+
+# OS
+.DS_Store
+logs/
+*.tgz
+*.log

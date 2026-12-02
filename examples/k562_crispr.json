@@ -1,0 +1,42 @@
+{
+  "run_id": "demo-k562-crispr",
+  "title": "K562 Single & Combinatorial CRISPRi Screen",
+  "notes": "Demonstrates single-gene and pairwise combinatorial knockdowns hydrated from CellGemma kg_sentences.json.",
+  "dataset": "k562",
+  "cell_idx": 0,
+  "perturbations": [
+    {
+      "label": "MYC knockdown",
+      "modality": "crispr",
+      "gene": "MYC",
+      "metadata": {
+        "pathway": "cell_cycle_transcription"
+      }
+    },
+    {
+      "label": "TP53 knockdown",
+      "modality": "crispr",
+      "gene": "TP53",
+      "metadata": {
+        "pathway": "dna_damage_response"
+      }
+    },
+    {
+      "label": "MYC + TP53 dual knockdown",
+      "modality": "combinatorial",
+      "components": [
+        {
+          "modality": "crispr",
+          "gene": "MYC"
+        },
+        {
+          "modality": "crispr",
+          "gene": "TP53"
+        }
+      ],
+      "metadata": {
+        "pathway": "combinatorial_epistasis"
+      }
+    }
+  ]
+}

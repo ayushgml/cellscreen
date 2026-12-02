@@ -1,0 +1,53 @@
+{
+  "run_id": "demo-tahoe-drugs",
+  "title": "Tahoe-100M Small-Molecule Pilot Screen",
+  "notes": "Example small-molecule panel spanning HDAC, MEK, and proteasomal mechanisms.",
+  "dataset": "tahoe",
+  "cell_idx": 0,
+  "perturbations": [
+    {
+      "label": "Panobinostat 0.5 uM",
+      "modality": "small_molecule",
+      "drug_name": "Panobinostat",
+      "smiles": "Cc1[nH]c2ccccc2c1CCNCc1ccc(/C=C/C(=O)NO)cc1",
+      "concentration": "0.5 uM",
+      "metadata": {
+        "moa": "HDAC inhibitor",
+        "class": "epigenetic"
+      }
+    },
+    {
+      "label": "Vorinostat 1.0 uM",
+      "modality": "small_molecule",
+      "drug_name": "Vorinostat",
+      "smiles": "O=C(CCCCCCC(=O)Nc1ccccc1)NO",
+      "concentration": "1.0 uM",
+      "metadata": {
+        "moa": "HDAC inhibitor",
+        "class": "epigenetic"
+      }
+    },
+    {
+      "label": "Trametinib 0.1 uM",
+      "modality": "small_molecule",
+      "drug_name": "Trametinib",
+      "smiles": "CC1=C2C(=C(N(C1=O)C)Nc3ccc(cc3F)I)C(=O)N(C(=O)N2c4cccc(c4)NC(=O)C)C5CC5",
+      "concentration": "0.1 uM",
+      "metadata": {
+        "moa": "MEK1/2 inhibitor",
+        "class": "kinase"
+      }
+    },
+    {
+      "label": "Bortezomib 0.05 uM",
+      "modality": "small_molecule",
+      "drug_name": "Bortezomib",
+      "smiles": "B(C(CC(C)C)NC(=O)C(CC1=CC=CC=C1)NC(=O)C2=NC=CN=C2)(O)O",
+      "concentration": "0.05 uM",
+      "metadata": {
+        "moa": "26S proteasome inhibitor",
+        "class": "proteostasis"
+      }
+    }
+  ]
+}
