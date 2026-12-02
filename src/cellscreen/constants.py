@@ -29,6 +29,8 @@ DEFAULT_TEMPERATURE = 0.7
 DEFAULT_MAX_NEW_TOKENS = 8192
 DEFAULT_TOP_K_GENES = 1000
 DEFAULT_CONCURRENCY = 2
+# A full 8,192-token perturbation takes ~7-9 minutes on M4 MLX or L4 vLLM.
+DEFAULT_REQUEST_TIMEOUT_S = 1800.0
 
 # All 13 pretrained ExpressionDecoders bundled in google/cellgemma-e4b
 DATASET_REGISTRY: dict[str, dict[str, str]] = {

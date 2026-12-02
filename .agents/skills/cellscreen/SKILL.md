@@ -16,8 +16,7 @@ All screen state lives in `runs/<run_id>/` (`manifest.json`, append-only `result
 
 ```bash
 uv run cellscreen status runs/<run_id> --json
-uv run cellscreen health --json        # CellScreen's MLX or mock server
-curl -s localhost:8410/v1/models       # a vLLM server
+uv run cellscreen health --json        # works for MLX, mock, and vLLM servers
 ```
 
 ## 2. Make sure a model server is running on port 8410
@@ -35,13 +34,14 @@ curl -s localhost:8410/v1/models       # a vLLM server
 
 ```bash
 uv run cellscreen init runs/<run_id> --from <spec.json>
-uv run cellscreen run runs/<run_id> --timeout 1800            # resumes; finished items are skipped
-uv run cellscreen run runs/<run_id> --limit 3 --timeout 1800  # quick pilot
-uv run cellscreen run runs/<run_id> --retry-errors --timeout 1800
+uv run cellscreen run runs/<run_id>                  # resumes; finished items are skipped
+uv run cellscreen run runs/<run_id> --limit 3        # quick pilot
+uv run cellscreen run runs/<run_id> --retry-errors
 ```
 
-Each perturbation generates 8,192 tokens and takes minutes, so always pass `--timeout 1800`.
-Pick the decoder (`dataset`) that matches the assay: `uv run cellscreen list-decoders`.
+Each perturbation generates up to 8,192 tokens and takes minutes (`--timeout` defaults to `1800` s;
+raise it if needed). Pick the decoder (`dataset`) that matches the assay:
+`uv run cellscreen list-decoders`.
 
 ## 4. Report and hand off
 

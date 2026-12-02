@@ -95,12 +95,12 @@ The server handles one request at a time, so extra `--concurrency` only queues r
 
 ```bash
 uv run cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
-uv run cellscreen run runs/tahoe-pilot --timeout 1800
+uv run cellscreen run runs/tahoe-pilot
 open runs/tahoe-pilot/report.html
 ```
 
-`--timeout` is the per-request limit in seconds. Keep it above the time one perturbation takes
-on your machine (see the table above), or requests time out and retry.
+`--timeout` is the per-request limit in seconds (default `1800`). Raise it if a perturbation
+takes longer on your machine, or requests will time out and retry.
 
 ## Run on an NVIDIA GPU with vLLM
 
@@ -121,7 +121,7 @@ vllm serve google/cellgemma-e4b \
   --port 8410
 
 cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
-cellscreen run runs/tahoe-pilot --concurrency 2 --timeout 1800
+cellscreen run runs/tahoe-pilot --concurrency 2
 ```
 
 These flags were needed to fit a 24 GB L4. The bf16 weights take 14.6 GB, and vLLM's defaults
@@ -131,8 +131,8 @@ tokens, enough for 8 requests at once. Tahoe prompts are about 4,150 tokens, so
 `--max-model-len 12992` leaves room for the 8,192 generated tokens. On a 40 GB or larger GPU
 you can drop `--enforce-eager` and raise `--max-model-len` and `--max-num-seqs`.
 
-`cellscreen health` expects CellScreen's own server, so use `curl localhost:8410/v1/models` to
-check a vLLM server instead.
+`cellscreen health` works against vLLM too (falling back to `/v1/models` when `/metrics` is
+Prometheus text instead of JSON).
 
 ### Google Colab without a browser
 

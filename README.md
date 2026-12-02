@@ -64,7 +64,7 @@ open runs/demo/report.html
 uv run cellscreen quantize --output models/cellgemma-e4b-q8 --recipe ple_q8   # once, 15.6 GB download
 uv run cellscreen serve --model models/cellgemma-e4b-q8 --port 8410
 uv run cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
-uv run cellscreen run runs/tahoe-pilot --timeout 1800
+uv run cellscreen run runs/tahoe-pilot
 open runs/tahoe-pilot/report.html
 ```
 
@@ -78,7 +78,7 @@ vllm serve google/cellgemma-e4b --served-model-name google/cellgemma-e4b \
   --max-model-len 12992 --max-num-seqs 4 --max-num-batched-tokens 4096 \
   --gpu-memory-utilization 0.95 --enforce-eager --port 8410
 cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
-cellscreen run runs/tahoe-pilot --concurrency 2 --timeout 1800
+cellscreen run runs/tahoe-pilot --concurrency 2
 ```
 
 These flags fit a 24 GB L4. The [guide](docs/guide.md#run-on-an-nvidia-gpu-with-vllm)
@@ -86,16 +86,16 @@ explains them and shows how to run on Google Colab without opening a browser.
 
 ## Measured performance
 
-Each perturbation generates the 8,192 tokens the model card recommends.
+Each perturbation generates up to the 8,192 tokens the model card recommends.
 
 | Setup | Model | Time per perturbation | Memory |
 | --- | --- | --- | --- |
-| Apple M4, 16 GB, MLX | `ple_q8` checkpoint (5.9 GB) | about 430 s | 7.2 GB peak |
+| Apple M4, 16 GB, MLX | `ple_q8` checkpoint (5.9 GB) | 360–430 s (43 s when stopping early) | 7.2 GB peak |
 | NVIDIA L4, 24 GB, vLLM | bf16 original | about 520 s; 4 in 17 min at concurrency 2 | 14.6 GB weights |
 
-The 8-bit Mac checkpoint tracks the full-precision model closely. For the same drug, its
-predicted log-fold changes correlate at 0.89 with the bf16 GPU run across 19,720 genes, against
-0.22 between two different drugs.
+The 8-bit Mac checkpoint tracks the full-precision model closely across all four pilot drugs:
+same-drug predicted log-fold changes correlate at `r = 0.74–0.92` (mean `0.85`) across 19,720
+genes against the bf16 GPU run, compared to `0.21–0.51` between different drugs.
 
 ## Documentation
 
@@ -110,7 +110,7 @@ predicted log-fold changes correlate at 0.89 with the bf16 GPU run across 19,720
 | --- | --- |
 | `cellscreen quantize` | Convert CellGemma to a PLE-safe MLX checkpoint |
 | `cellscreen serve` | Start the local MLX server (`--mock` for a model-free dry run) |
-| `cellscreen health` | Check the local server and its throughput |
+| `cellscreen health` | Check a local MLX or vLLM server and its status |
 | `cellscreen list-decoders` | List the 13 Stage-2 decoders |
 | `cellscreen init` | Create a run folder from a screen JSON |
 | `cellscreen run` | Run or resume pending perturbations and refresh the report |

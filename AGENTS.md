@@ -18,8 +18,8 @@ repository or driving CellScreen screens.
    (`<bos><|turn>user\n...<turn|>\n<|turn>model\n`, tokenized with `add_special_tokens=False`).
 4. **Quantize PLE-safely.** Use `--recipe ple_q8` on 16 GB Macs and `ple_bf16` on 24 GB or
    more. Never use `uniform` for real screens.
-5. **Allow for long requests.** Every perturbation generates 8,192 tokens, which takes minutes.
-   Pass `--timeout 1800` to `cellscreen run`.
+5. **Allow for long requests.** Every perturbation generates up to 8,192 tokens, which takes
+   minutes. `cellscreen run` defaults to `--timeout 1800`; raise it further on slower hardware.
 6. **Verify changes.** Run `uv run pytest` and `uv run ruff check src tests` after code edits.
 
 ## Backends
@@ -27,8 +27,8 @@ repository or driving CellScreen screens.
 - **Apple Silicon:** `uv run cellscreen serve --model <checkpoint> --port 8410`, one request at
   a time.
 - **NVIDIA GPU:** a vLLM server on port 8410; see `docs/guide.md` for flags that fit a 24 GB
-  card. `cellscreen health` only understands CellScreen's own server, so check vLLM with
-  `curl localhost:8410/v1/models`.
+  card. `cellscreen health` works against both CellScreen's server and vLLM (falling back to
+  `/v1/models`).
 - **Dry run:** `uv run cellscreen serve --mock --port 8410`.
 
 ## Skills

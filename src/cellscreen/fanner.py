@@ -18,6 +18,7 @@ import httpx
 from cellscreen.assets import CellGemmaAssetManager, ControlCellData
 from cellscreen.constants import (
     DEFAULT_CONCURRENCY,
+    DEFAULT_REQUEST_TIMEOUT_S,
     GEMMA4_EOS_TOKEN_ID,
     GEMMA4_TURN_END,
     GEMMA4_TURN_END_TOKEN_ID,
@@ -47,7 +48,7 @@ class AsyncScreenFanner:
         kg_sentences: dict[str, str] | None = None,
         server_url: str | None = None,
         concurrency: int = DEFAULT_CONCURRENCY,
-        timeout_s: float = 300.0,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
         max_retries: int = 2,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -270,7 +271,7 @@ def run_fanner_sync(
     concurrency: int = DEFAULT_CONCURRENCY,
     retry_errors: bool = False,
     limit: int | None = None,
-    timeout_s: float = 300.0,
+    timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     max_retries: int = 2,
     on_progress: ProgressCallback | None = None,
 ) -> RunStatusSummary:
@@ -314,7 +315,7 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     parser.add_argument("--retry-errors", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--timeout", type=float, default=300.0)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_REQUEST_TIMEOUT_S)
     args = parser.parse_args()
 
     console = Console()

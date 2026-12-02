@@ -31,6 +31,7 @@ from cellscreen.constants import (
     DEFAULT_CONCURRENCY,
     DEFAULT_HF_MODEL_ID,
     DEFAULT_MAX_NEW_TOKENS,
+    DEFAULT_REQUEST_TIMEOUT_S,
     DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT,
     DEFAULT_TEMPERATURE,
@@ -144,6 +145,60 @@ def serve_cmd(
     run_server(model, host=host, port=port, mock=mock)
 
 
+def _try_json_dict(resp: httpx.Response) -> dict | None:
+    if resp.status_code != 200 or not resp.content:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def probe_server_health(
+    server_url: str,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = 5.0,
+) -> dict:
+    """Inspect a CellScreen MLX/mock server or fall back to OpenAI-compatible /v1/models (vLLM)."""
+    base = server_url.rstrip("/")
+    own_client = client is None
+    http = client if client is not None else httpx.Client(timeout=timeout)
+    try:
+        health_resp = http.get(f"{base}/health", timeout=timeout)
+        health_json = _try_json_dict(health_resp)
+
+        # Native CellScreen server exposes JSON /health (with "backend") and JSON /metrics.
+        if health_json is not None and "backend" in health_json:
+            metrics_resp = http.get(f"{base}/metrics", timeout=timeout)
+            metrics_json = _try_json_dict(metrics_resp)
+            return {"health": health_json, "metrics": metrics_json}
+
+        # vLLM (empty 200 /health + Prometheus text /metrics) or any OpenAI-compatible server.
+        models_resp = http.get(f"{base}/v1/models", timeout=timeout)
+        models_resp.raise_for_status()
+        models_data = models_resp.json()
+        entries = models_data.get("data", []) if isinstance(models_data, dict) else []
+        model_ids = [str(item["id"]) for item in entries if isinstance(item, dict) and "id" in item]
+        owned_by = {
+            str(item.get("owned_by", "")).lower() for item in entries if isinstance(item, dict)
+        }
+        backend = "vllm" if "vllm" in owned_by else "openai-compatible"
+        return {
+            "health": {
+                "status": "ok",
+                "backend": backend,
+                "model": model_ids[0] if model_ids else "unknown",
+                "models": model_ids,
+            },
+            "metrics": None,
+        }
+    finally:
+        if own_client:
+            http.close()
+
+
 @app.command("health")
 def health_cmd(
     server_url: str = typer.Option(
@@ -152,13 +207,9 @@ def health_cmd(
     ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Check health and live telemetry of the local MLX server."""
+    """Check health of a CellScreen MLX/mock server or an OpenAI-compatible server (e.g. vLLM)."""
     try:
-        h = httpx.get(f"{server_url.rstrip('/')}/health", timeout=5.0)
-        h.raise_for_status()
-        m = httpx.get(f"{server_url.rstrip('/')}/metrics", timeout=5.0)
-        m.raise_for_status()
-        payload = {"health": h.json(), "metrics": m.json()}
+        payload = probe_server_health(server_url)
     except Exception as exc:
         console.print(f"[red]Server unreachable at {server_url}:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -167,17 +218,22 @@ def health_cmd(
         typer.echo(json.dumps(payload, indent=2))
         return
 
-    console.print(
-        Panel.fit(
-            f"[green]Status:[/green] {payload['health']['status']}\n"
-            f"[bold]Backend:[/bold] {payload['health']['backend']} "
-            f"(Metal={payload['health']['metal_available']})\n"
-            f"[bold]Model:[/bold] {payload['health']['model']}\n"
-            f"[bold]Requests:[/bold] {payload['metrics']['requests_ok']}/{payload['metrics']['requests_total']} ok "
-            f"(avg {payload['metrics']['avg_generation_tps']} tok/s, peak {payload['metrics']['peak_memory_gb']} GB)",
-            title=f"CellScreen Server · {server_url}",
+    health = payload["health"]
+    metrics = payload.get("metrics")
+    lines = [f"[green]Status:[/green] {health.get('status', 'ok')}"]
+    if "metal_available" in health:
+        lines.append(
+            f"[bold]Backend:[/bold] {health['backend']} (Metal={health['metal_available']})"
         )
-    )
+    else:
+        lines.append(f"[bold]Backend:[/bold] {health.get('backend', 'unknown')}")
+    lines.append(f"[bold]Model:[/bold] {health.get('model', 'unknown')}")
+    if isinstance(metrics, dict):
+        lines.append(
+            f"[bold]Requests:[/bold] {metrics['requests_ok']}/{metrics['requests_total']} ok "
+            f"(avg {metrics['avg_generation_tps']} tok/s, peak {metrics['peak_memory_gb']} GB)"
+        )
+    console.print(Panel.fit("\n".join(lines), title=f"CellScreen Server · {server_url}"))
 
 
 @app.command("init")
@@ -252,7 +308,9 @@ def run_cmd(
     concurrency: int = typer.Option(DEFAULT_CONCURRENCY, "--concurrency", "-c", min=1),
     retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry previously failed items"),
     limit: int | None = typer.Option(None, "--limit", help="Process at most N pending perturbations"),
-    timeout: float = typer.Option(300.0, "--timeout", help="Per-request HTTP timeout in seconds"),
+    timeout: float = typer.Option(
+        DEFAULT_REQUEST_TIMEOUT_S, "--timeout", help="Per-request HTTP timeout in seconds"
+    ),
     no_report: bool = typer.Option(False, "--no-report", help="Skip regenerating report.html after run"),
 ) -> None:
     """Statelessly run or resume pending perturbations in a run directory and update report.html."""
