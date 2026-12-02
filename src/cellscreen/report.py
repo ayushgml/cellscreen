@@ -1055,6 +1055,9 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
     }});
 
     // --- 2. Tooltip helpers ---
+    // Escape run data (user-supplied labels and ids, gene names) before inserting it as HTML.
+    const esc = (value) => String(value).replace(/[&<>"']/g, (ch) => ({{"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}})[ch]);
+
     function showTip(evt, htmlContent) {{
       tooltip.innerHTML = htmlContent;
       tooltip.classList.add("visible");
@@ -1110,11 +1113,11 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
         const cy = sy(p.salience);
         const dx = p.lfc >= 0 ? 7 : -7;
         const anchor = p.lfc >= 0 ? "start" : "end";
-        return `<text x="${{(cx + dx).toFixed(1)}}" y="${{(cy + 3).toFixed(1)}}" text-anchor="${{anchor}}" fill="var(--ink)" font-size="10.5" font-weight="600">${{p.gene}}</text>`;
+        return `<text x="${{(cx + dx).toFixed(1)}}" y="${{(cy + 3).toFixed(1)}}" text-anchor="${{anchor}}" fill="var(--ink)" font-size="10.5" font-weight="600">${{esc(p.gene)}}</text>`;
       }}).join("");
 
       box.innerHTML = `
-        <svg class="chart-svg" viewBox="0 0 ${{W}} ${{H}}" role="img" aria-label="Volcano plot for ${{item.label}}">
+        <svg class="chart-svg" viewBox="0 0 ${{W}} ${{H}}" role="img" aria-label="Volcano plot for ${{esc(item.label)}}">
           ${{gridLines}}
           <line x1="${{M.left}}" y1="${{M.top + ph}}" x2="${{M.left + pw}}" y2="${{M.top + ph}}" stroke="var(--ink-muted)" stroke-width="1" />
           <line x1="${{M.left}}" y1="${{M.top}}" x2="${{M.left}}" y2="${{M.top + ph}}" stroke="var(--ink-muted)" stroke-width="1" />
@@ -1127,7 +1130,7 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
       box.querySelectorAll(".v-dot").forEach((el) => {{
         el.addEventListener("mousemove", (ev) => {{
           const p = item.volcano[Number(el.dataset.idx)];
-          showTip(ev, `<strong>${{p.gene}}</strong> (${{p.direction.toUpperCase()}} #${{p.rank + 1}})<br>LFC: ${{p.lfc >= 0 ? '+' : ''}}${{p.lfc.toFixed(4)}}<br>Expr: ${{p.control.toFixed(3)}} → ${{p.predicted.toFixed(3)}}`);
+          showTip(ev, `<strong>${{esc(p.gene)}}</strong> (${{p.direction.toUpperCase()}} #${{p.rank + 1}})<br>LFC: ${{p.lfc >= 0 ? '+' : ''}}${{p.lfc.toFixed(4)}}<br>Expr: ${{p.control.toFixed(3)}} → ${{p.predicted.toFixed(3)}}`);
         }});
         el.addEventListener("mouseleave", hideTip);
       }});
@@ -1153,7 +1156,7 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
       const maxMag = Math.max(0.1, item.max_abs_lfc);
       const mkList = (arr, cls) => arr.length ? arr.slice(0, 8).map((g) => {{
         const pct = Math.min(100, (Math.abs(g.lfc) / maxMag) * 100).toFixed(1);
-        return `<li class="gene-row"><span>${{g.gene}}</span><span class="gene-bar-track"><span class="gene-bar-fill ${{cls}}" style="width:${{pct}}%"></span></span><span class="num ${{cls}}-text">${{g.lfc >= 0 ? '+' : ''}}${{g.lfc.toFixed(3)}}</span></li>`;
+        return `<li class="gene-row"><span>${{esc(g.gene)}}</span><span class="gene-bar-track"><span class="gene-bar-fill ${{cls}}" style="width:${{pct}}%"></span></span><span class="num ${{cls}}-text">${{g.lfc >= 0 ? '+' : ''}}${{g.lfc.toFixed(3)}}</span></li>`;
       }}).join("") : '<li class="mono-note">None</li>';
 
       upEl.innerHTML = mkList(item.top_up, "up");
@@ -1177,7 +1180,7 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
 
       const colHeaders = hm.genes.map((g, ci) => {{
         const x = labelW + ci * cellW + cellW / 2;
-        return `<text x="${{x}}" y="${{topPad - 8}}" text-anchor="start" fill="var(--ink-muted)" font-size="10.5" transform="rotate(-48 ${{x}} ${{topPad - 8}})">${{g}}</text>`;
+        return `<text x="${{x}}" y="${{topPad - 8}}" text-anchor="start" fill="var(--ink-muted)" font-size="10.5" transform="rotate(-48 ${{x}} ${{topPad - 8}})">${{esc(g)}}</text>`;
       }}).join("");
 
       const rowsSvg = hm.rows.map((row, ri) => {{
@@ -1190,7 +1193,7 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
           const opacity = !c.present ? 0.55 : (0.14 + 0.86 * intensity).toFixed(2);
           return `<rect class="hm-cell" data-ri="${{ri}}" data-ci="${{ci}}" x="${{x + 1}}" y="${{y + 1}}" width="${{cellW - 2}}" height="${{cellH - 2}}" rx="3" fill="${{fill}}" fill-opacity="${{opacity}}" style="cursor:pointer" />`;
         }}).join("");
-        return `<g class="hm-row" data-item-id="${{row.item_id}}"><text x="${{labelW - 10}}" y="${{y + cellH / 2 + 4}}" text-anchor="end" fill="var(--ink)" font-size="11.5" style="cursor:pointer">${{lbl}}</text>${{cells}}</g>`;
+        return `<g class="hm-row" data-item-id="${{esc(row.item_id)}}"><text x="${{labelW - 10}}" y="${{y + cellH / 2 + 4}}" text-anchor="end" fill="var(--ink)" font-size="11.5" style="cursor:pointer">${{esc(lbl)}}</text>${{cells}}</g>`;
       }}).join("");
 
       box.innerHTML = `<svg class="chart-svg" style="min-width:${{W}}px" viewBox="0 0 ${{W}} ${{H}}" role="img" aria-label="Perturbation by gene LFC heatmap">${{colHeaders}}${{rowsSvg}}</svg>`;
@@ -1202,7 +1205,7 @@ def render_report_html(manifest: RunManifest, records: list[ScreenResultRecord])
           const detail = c.present
             ? `LFC: ${{c.lfc >= 0 ? '+' : ''}}${{c.lfc.toFixed(4)}} (${{c.direction.toUpperCase()}} #${{c.rank + 1}})`
             : "Not in top residual DEGs";
-          showTip(ev, `<strong>${{row.label}}</strong><br>Gene: <strong>${{c.gene}}</strong><br>${{detail}}`);
+          showTip(ev, `<strong>${{esc(row.label)}}</strong><br>Gene: <strong>${{esc(c.gene)}}</strong><br>${{detail}}`);
         }});
         el.addEventListener("mouseleave", hideTip);
         el.addEventListener("click", () => {{
