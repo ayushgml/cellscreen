@@ -21,6 +21,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from cellscreen import __version__
 from cellscreen.constants import (
     DEFAULT_HF_MODEL_ID,
     DEFAULT_MAX_NEW_TOKENS,
@@ -329,7 +330,7 @@ def create_app(engine: InferenceEngine) -> FastAPI:
     """Build the stateless FastAPI application around any InferenceEngine."""
     app = FastAPI(
         title="CellScreen MLX Inference Server",
-        version="0.1.0",
+        version=__version__,
         description="Stateless local Apple MLX inference server for DeepMind CellGemma E4B.",
     )
     gpu_lock = asyncio.Lock()

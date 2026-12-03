@@ -34,14 +34,27 @@
 }
 ```
 
-### Single CRISPR Knockdown (auto-hydrates from `kg_sentences.json`)
+### Single CRISPR Knockdown / Activation (auto-hydrates from `kg_sentences.json`)
 ```json
 {
   "label": "MYC knockdown",
   "modality": "crispr",
-  "gene": "MYC"
+  "gene": "MYC",
+  "direction": "knockdown"
 }
 ```
+> `direction` defaults automatically by dataset (`activation` for `norman` CRISPRa; `knockdown` for CRISPRi datasets).
+
+### Optional Per-Item Fields & Metadata
+Any perturbation spec may also set:
+- `cell_idx`: per-item control cell index (overrides manifest `cell_idx`)
+- `seed`: per-item integer sampling seed (included in condition `item_id`)
+- `generation`: partial per-item overrides (`temperature`, `max_new_tokens`, `top_p`, `top_k`)
+- `metadata`: typed context fields such as `compound_id`, `exposure_hours`, `vehicle`, `bio_prep_id`, `target_genes`
+
+### Optional Extras
+- `cellscreen[anndata]`: enables `cellscreen export-h5ad` (`anndata`, `h5py`, `pandas`)
+- `cellscreen[ingest]`: enables `.h5ad` and `.parquet` inputs in `cellscreen controls import` (`pyarrow` + `[anndata]`)
 
 ### Cytokine (auto-hydrates from `kg_sentences.json`)
 ```json
@@ -77,10 +90,16 @@
 
 ```text
 runs/<run_id>/
-├── manifest.json         # Immutable run spec + content-hashed item_ids
+├── manifest.json         # Immutable run spec + condition-hashed item_ids (schema v1.1)
+├── controls_pack.json    # Optional portable same-assay controls pack + measured-feature mask
 ├── results.jsonl         # Append-only fsync'd records (source of truth for resume)
-├── vectors/<item_id>.npz # Full float32 predicted_expr & predicted_lfc arrays
-├── report.html           # Offline interactive scientific-editorial HTML report
+├── vectors/*.npz         # Immutable per-execution float32 ctrl/baseline/predicted/LFC arrays
+├── analysis.json         # Linearly decomposable cancer programs & Szalai covariates
+├── telemetry.json        # Boundary-separated server lock-wait, service & HTTP attempt timings
+├── plate_plan.json       # Optional CPU 96/24-well randomized validation plate plan
+├── plate_map.csv         # Paired RFC-4180 formula-safe well map (shared layout_sha256)
+├── shortlist.json        # Optional Stage-1 triage shortlist / calibration output
+├── report.html           # Offline interactive report (full NPZ contrasts + Decision Dossier)
 ├── HANDOFF.md            # Optional cross-agent summary (`cellscreen handoff --write`)
 └── .run.lock             # OS advisory flock (auto-released on crash/exit)
 ```

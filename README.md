@@ -59,6 +59,10 @@ uv tool install cellscreen
 # pip
 pip install cellscreen
 
+# Optional extras for AnnData .h5ad export or Parquet/.h5ad controls ingestion
+pip install "cellscreen[anndata]"
+pip install "cellscreen[ingest]"
+
 # Homebrew (macOS)
 brew install ayushgml/tap/cellscreen
 ```

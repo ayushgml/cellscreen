@@ -2,37 +2,38 @@
 
 All notable changes to CellScreen are documented in this file.
 
-## [Unreleased]
+## [0.2.0] — 2026-12-04
+
+Major translational oncology, integrity, and offline analysis upgrade over `0.1.0`.
 
 ### Added
-- **Gate 1 — Replay Integrity, Upstream Parity & Linear Cancer Programs:** Unified NPZ vector
-  validation (`p - c == (p - b) + (b - c)` within `1e-6`), upstream prompt sort & repeat-parse
-  parity modes, collision policy (`first_occurrence` / `drop_ambiguous` / `legacy_last_write`),
-  dataset-aware CRISPR direction (`Gene activation:` for `norman`), fixed-universe linearly
-  decomposable cancer programs (`HALLMARK_INTERFERON_ALPHA_RESPONSE`, `HALLMARK_APOPTOSIS`,
-  `HALLMARK_G2M_CHECKPOINT`) with Szalai death/proliferation scatter plots, and full-vector
-  Python-side `report.html` with `p - b` / `p - c` / `b - c` contrast toggles and bounded
-  within-sign rank percentiles.
-- **Gate 2 — Execution Identity, Immutable Storage, Preflight & Telemetry:** Condition `item_id`
-  separated from `execution_fingerprint` for hybrid MLX/vLLM resume, immutable per-publication
-  vector paths, end-to-end per-item seed/generation overrides, tokenizer-only `cellscreen preflight`,
-  conditional `--no-top-k` / `--served-model-name`, and boundary-separated server `gpu_lock` wait
-  vs service vs HTTP attempt telemetry (`telemetry.json`).
-- **Gate 3 — Signature Reversal, `.h5ad` Export, Eval, Phase A Priors & Portable Controls:**
-  Two-pass streaming `cellscreen match` (Chen et al. 2017 `sRGES` + linear reversal + Szalai
-  viability flags), AnnData `.h5ad` export (`cellscreen export-h5ad`), Section 4A Endpoint 2
-  held-out evaluator (`cellscreen eval`), auditable Phase A priors (`HGNCResolver`, GMT parser,
-  `DepMap24Q4Store`), portable `controls_pack.json` ingestion (`cellscreen controls import`) with
-  measured-feature masks and Endpoint 1 `sciplex` qualification, plus offline dose-response and
-  matched-context transcriptional contrast.
-- **Gate 4 — Short-Cap Triage Gate, Multi-Context Panels/Stability, Signed Epistasis & CPU Plates:**
-  Stratified Endpoint 5 triage calibration (`cellscreen triage`, `shortlist.json`), panel/seed
-  expansion (`cellscreen expand-panel`) distinguishing technical cell indices from biological units,
-  Endpoint 3 sampling stability (`cellscreen stability`) with full checkpoint SHA-256 hashing,
-  signed prior-corrected epistasis `Delta - (c - b)` + 3-arm uncertainty + Endpoint 4 Norman split
-  evaluator (`cellscreen epistasis`), CPU 24/96-well plate layout selector (`cellscreen plate`,
-  `plate_plan.json`, Unicode-NFKC formula-safe `plate_map.csv`, embedded `report.html` Decision
-  Dossier), and reproducible Endpoint 6 pilot benchmark (`scripts/benchmark_plate_pilot.py`).
+- **Upstream Parity, Replay Integrity & Linear Cancer Programs:**
+  - Unified NPZ vector validation across `status`, `run`, `analyze`, `report`, and downstream tools (`p - c == (p - b) + (b - c)` within `1e-6`).
+  - Upstream-matching prompt sorting (`upstream_parity` vs `legacy_v1`), repeat-preserving parsing (`upstream_repeats` vs `legacy_dedup_v1`), explicit collision policies (`first_occurrence`, `drop_ambiguous`, `legacy_last_write`), and dataset-aware CRISPR direction (`Gene activation:` for `norman` CRISPRa).
+  - Fixed-universe linearly decomposable cancer programs (`HALLMARK_INTERFERON_ALPHA_RESPONSE`, `HALLMARK_APOPTOSIS`, `HALLMARK_G2M_CHECKPOINT`) with Szalai death/proliferation scatter plots and overlap-excluded ($T \setminus D$) sensitivity checks.
+  - Full-vector Python-side `report.html` with `p - b` / `p - c` / `b - c` contrast toggles, bounded within-sign rank percentiles, explicit cell missingness states, and multi-context `(cell_idx, cell_line, seed)` row labels.
+- **Execution Identity, Immutable Storage, Preflight & Telemetry:**
+  - Condition `item_id` separated from `execution_fingerprint` so hybrid Mac (MLX) ↔ GPU (vLLM) resume preserves item identity without overwriting prior NPZ publications.
+  - Per-item `seed` and `generation` overrides wired end-to-end into `/v1/completions` and `results.jsonl`.
+  - Tokenizer-only `cellscreen preflight` checking context limits (e.g., 4,800-token L4 boundary), wire compatibility (`--no-top-k`, `--served-model-name`), and local PLE RAM guidance.
+  - Boundary-separated `telemetry.json` separating native server `gpu_lock` wait, engine service time, and per-HTTP-attempt timings, plus deterministic full-weight `checkpoint_sha256` hashing on MLX checkpoints.
+- **Signature Reversal, `.h5ad` Export, Eval, Priors & Portable Controls:**
+  - Two-pass bounded-memory `cellscreen match` implementing Chen et al. (2017) `sRGES` + linear reversal with Szalai viability flags.
+  - `cellscreen export-h5ad` (`[anndata]` extra) exporting validated `X`, 6 expression/contrast/mask layers, and control/perturbation metadata for `scanpy`, `pertpy`, and `cell-eval2`.
+  - `cellscreen eval` held-out benchmark mode comparing predictions against identity ($p=c$), mean-shift ($p=b$), and a disjoint training-only Ridge baseline.
+  - Auditable Phase A prior loaders (`HGNCResolver`, GMT parser, `DepMap24Q4Store` with `CVCL`–`ACH` crosswalk).
+  - `cellscreen controls import` (`[ingest]` extra for `.h5ad`/Parquet) importing same-assay controls into portable `controls_pack.json` packs with measured-feature masks, plus offline dose-response grouping and matched-context contrast.
+- **Triage Calibration, Multi-Context Panels/Stability, Signed Epistasis & CPU Plates:**
+  - `cellscreen triage` writing atomic `shortlist.json` sidecars and calibrating `2048` vs `8192` short-cap triage stratified by `early_stop` vs `at_cap`.
+  - `cellscreen expand-panel` expanding manifests across cell indices and seeds while distinguishing technical cell profiles from independent biological units, plus `cellscreen stability` evaluating $K=5$ sampling stability at $T=0.7$ per frozen configuration.
+  - `cellscreen epistasis` computing signed prior-corrected combination contrast $\Delta - (c - b) = r_{AB} - r_A - r_B$, pre-average per-arm zero-floor flags, per-arm `at_token_cap` / `finish_reason` flags, 3-arm replicate SE, and Norman `seen1`/`seen2` split evaluation.
+  - `cellscreen plate` designing randomized 96-well (36 perimeter PBS + controls + 25×2 reps) and 24-well (9×2 reps) validation layouts (`plate_plan.json`, Unicode-NFKC formula-safe `plate_map.csv` with shared `layout_sha256`, and embedded `report.html` Wet-Lab Decision Dossier), plus reproducible pilot benchmark runner `scripts/benchmark_plate_pilot.py`.
+
+### Fixed
+- Eliminated 52/96 false-zero heatmap cells and negative salience values in `report.html`.
+- Fixed dual-sign `+G`/`-G` silent last-write overwrite in `ExpressionDecoder.reconstruct`.
+- Fixed `norman` CRISPRa prompts emitting `Gene knockdown:` instead of `Gene activation:`.
+- Fixed concurrent `init --overwrite` locking and protected active controls packs from outer/nested run clobbering.
 
 ## [0.1.0] — 2026-12-02
 
