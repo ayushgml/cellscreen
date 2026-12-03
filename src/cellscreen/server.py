@@ -37,8 +37,9 @@ class CompletionRequest(BaseModel):
     max_tokens: int = Field(default=DEFAULT_MAX_NEW_TOKENS, ge=1, le=16384)
     temperature: float = Field(default=DEFAULT_TEMPERATURE, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
-    top_k: int = Field(default=64, ge=0)
+    top_k: int | None = Field(default=None, ge=0)
     stop: list[str] | str | None = None
+    stop_token_ids: list[int] | None = None
     seed: int | None = None
     # CellGemma prompts are pre-wrapped with <bos><|turn>user... so default False avoids duplicate <bos>.
     add_special_tokens: bool = False
@@ -71,12 +72,13 @@ class MLXCellGemmaEngine:
 
     backend = "mlx"
 
-    def __init__(self, model_path: str) -> None:
+    def __init__(self, model_path: str, *, served_model_name: str | None = None) -> None:
         # MLX streams are thread-local: the model must be loaded and run on one thread, or
         # generation fails with "There is no Stream(gpu, N) in current thread". All MLX work
         # goes through this single-worker executor (the pattern mlx-lm's own server uses).
         self._mlx_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cellscreen-mlx")
-        self.model_id = model_path
+        self.model_path = model_path
+        self.model_id = served_model_name or model_path
         self._mlx_thread.submit(self._load, model_path).result()
 
     def _load(self, model_path: str) -> None:
@@ -114,10 +116,13 @@ class MLXCellGemmaEngine:
         )
 
         stop_strings = self._normalize_stop_strings(req.stop)
+        effective_stop_ids = set(self._stop_token_ids)
+        if req.stop_token_ids:
+            effective_stop_ids.update(int(tid) for tid in req.stop_token_ids)
         sampler = make_sampler(
             temp=req.temperature,
             top_p=req.top_p,
-            top_k=req.top_k,
+            top_k=req.top_k if req.top_k is not None else 0,
         )
 
         chunks: list[str] = []
@@ -141,7 +146,7 @@ class MLXCellGemmaEngine:
             generation_tps = resp.generation_tps
             peak_memory = resp.peak_memory
 
-            if resp.token in self._stop_token_ids:
+            if resp.token in effective_stop_ids:
                 finish_reason = "stop"
                 break
 
@@ -201,11 +206,13 @@ class MockCellGemmaEngine:
                 "FOS", "JUN", "EGR1", "STAT1", "ISG15", "IFIT1",
             ]
 
-        digest = hashlib.sha256(req.prompt.encode("utf-8")).digest()
+        seed_salt = f"\n__seed__:{req.seed}" if req.seed is not None else ""
+        digest = hashlib.sha256((req.prompt + seed_salt).encode("utf-8")).digest()
         n = len(source_genes)
         used: set[str] = set()
         tokens: list[str] = []
-        for i in range(min(18, n)):
+        cap = min(18, n, max(1, req.max_tokens))
+        for i in range(cap):
             idx = (digest[i % len(digest)] + i * 7) % n
             gene = source_genes[idx]
             if gene in used:
@@ -219,7 +226,7 @@ class MockCellGemmaEngine:
             text=text,
             prompt_tokens=max(1, len(req.prompt.split())),
             completion_tokens=len(tokens),
-            finish_reason="stop",
+            finish_reason="length" if len(tokens) >= req.max_tokens else "stop",
             prompt_tps=1200.0,
             generation_tps=140.0,
             peak_memory_gb=0.1,
@@ -297,32 +304,38 @@ def create_app(engine: InferenceEngine) -> FastAPI:
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": engine.model_id,
+            "object": "model",
+            "owned_by": "google-deepmind",
+            "backend": engine.backend,
+        }
+        max_len = getattr(engine, "max_model_len", None)
+        if max_len is not None:
+            entry["max_model_len"] = int(max_len)
         return {
             "object": "list",
-            "data": [
-                {
-                    "id": engine.model_id,
-                    "object": "model",
-                    "owned_by": "google-deepmind",
-                    "backend": engine.backend,
-                }
-            ],
+            "data": [entry],
         }
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest) -> dict[str, Any]:
         telemetry.requests_total += 1
         telemetry.active_requests += 1
-        t0 = time.perf_counter()
+        t_req = time.perf_counter()
         try:
-            # Serialize Metal GPU execution cleanly so concurrent HTTP clients never contend on Metal buffers
+            # Serialize Metal GPU execution cleanly so concurrent HTTP clients never contend on Metal buffers;
+            # measure gpu_lock queue wait separately from actual engine generation service time.
             async with gpu_lock:
+                t_acquired = time.perf_counter()
+                lock_wait_s = t_acquired - t_req
                 gen = await asyncio.to_thread(engine.generate, req)
-            elapsed = time.perf_counter() - t0
+                service_s = time.perf_counter() - t_acquired
+            elapsed = lock_wait_s + service_s
             telemetry.requests_ok += 1
             telemetry.prompt_tokens_total += gen.prompt_tokens
             telemetry.completion_tokens_total += gen.completion_tokens
-            telemetry.total_generation_seconds += elapsed
+            telemetry.total_generation_seconds += service_s
             telemetry.peak_memory_gb = max(telemetry.peak_memory_gb, gen.peak_memory_gb)
 
             return {
@@ -345,6 +358,8 @@ def create_app(engine: InferenceEngine) -> FastAPI:
                 },
                 "cellscreen_metrics": {
                     "latency_ms": round(elapsed * 1000.0, 2),
+                    "lock_wait_ms": round(lock_wait_s * 1000.0, 2),
+                    "service_ms": round(service_s * 1000.0, 2),
                     "prompt_tps": round(gen.prompt_tps, 2),
                     "generation_tps": round(gen.generation_tps, 2),
                     "peak_memory_gb": round(gen.peak_memory_gb, 3),
@@ -365,10 +380,13 @@ def run_server(
     host: str = DEFAULT_SERVER_HOST,
     port: int = DEFAULT_SERVER_PORT,
     mock: bool = False,
+    served_model_name: str | None = None,
 ) -> None:
     """Launch the local stateless CellScreen MLX server."""
     engine: InferenceEngine = (
-        MockCellGemmaEngine(model_id=model_path) if mock else MLXCellGemmaEngine(model_path)
+        MockCellGemmaEngine(model_id=served_model_name or model_path)
+        if mock
+        else MLXCellGemmaEngine(model_path, served_model_name=served_model_name)
     )
     app = create_app(engine)
     uvicorn.run(app, host=host, port=port, log_level="info")
@@ -384,6 +402,11 @@ def main() -> None:
         default=DEFAULT_HF_MODEL_ID,
         help="Path to PLE-safe MLX model directory or Hugging Face repo id",
     )
+    parser.add_argument(
+        "--served-model-name",
+        default=None,
+        help="Optional model ID advertised on /v1/models (defaults to --model)",
+    )
     parser.add_argument("--host", default=DEFAULT_SERVER_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_SERVER_PORT)
     parser.add_argument(
@@ -392,4 +415,10 @@ def main() -> None:
         help="Run deterministic mock engine for testing without downloading weights",
     )
     args = parser.parse_args()
-    run_server(args.model, host=args.host, port=args.port, mock=args.mock)
+    run_server(
+        args.model,
+        served_model_name=args.served_model_name,
+        host=args.host,
+        port=args.port,
+        mock=args.mock,
+    )

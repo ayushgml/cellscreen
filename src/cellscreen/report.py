@@ -29,7 +29,11 @@ from cellscreen.analytics import (
 from cellscreen.constants import DATASET_REGISTRY
 from cellscreen.decoder import within_sign_rank_percentile
 from cellscreen.prompts import ParsedResidualTokens, parse_residual_genes_detailed
-from cellscreen.schemas import RunManifest, ScreenResultRecord
+from cellscreen.schemas import (
+    RunManifest,
+    ScreenResultRecord,
+    compute_config_fingerprint,
+)
 from cellscreen.store import RunStore, decode_gene_array
 
 MAX_REPORT_BYTES_100_ITEMS = 1_500_000
@@ -311,6 +315,7 @@ def _build_report_payload(
     *,
     store: RunStore | None = None,
     analysis: dict[str, Any] | None = None,
+    expected_fingerprints: dict[str, str] | None = None,
     max_heatmap_genes: int = 24,
     max_heatmap_rows: int = 28,
     max_volcano_points: int = 30,
@@ -381,11 +386,14 @@ def _build_report_payload(
                 max_inc = max(eff_deltas, default=0.0)
 
         item_max_inc[rec.item_id] = max_inc
+        # Reparse each record with the exact parse_mode & collision_policy that produced its NPZ
+        rec_parse_mode = rec.parse_mode or parse_mode
+        rec_collision_policy = rec.collision_policy or collision_policy
         lookup, _, parsed = _resolve_rank_lookup(
             rec,
             g2i,
-            parse_mode=parse_mode,
-            collision_policy=collision_policy,
+            parse_mode=rec_parse_mode,
+            collision_policy=rec_collision_policy,
         )
         rank_lookups[rec.item_id] = lookup
         compact_diags[rec.item_id] = _build_compact_parse_diagnostics(rec, parsed)
@@ -813,6 +821,13 @@ def _build_report_payload(
                     round(zero_frac, 4) if zero_frac is not None else None
                 ),
                 "provenance_status": provenance,
+                "execution_fingerprint": rec.execution_fingerprint,
+                "execution_fingerprint_short": (
+                    rec.execution_fingerprint[:12] if rec.execution_fingerprint else None
+                ),
+                "finish_reason": rec.finish_reason,
+                "at_token_cap": rec.at_token_cap,
+                "effective_seed": rec.effective_seed,
                 "vector_sha256_short": vec_sha[:12] if vec_sha else None,
                 "latency_ms": round(rec.latency_ms, 1),
                 "prompt_tokens": rec.prompt_tokens,
@@ -833,6 +848,34 @@ def _build_report_payload(
     ds_info = DATASET_REGISTRY.get(manifest.dataset, {})
     expr_scale, scale_formula = _format_scale_display(ok_records, manifest.dataset)
     provenance_values = sorted({i["provenance_status"] for i in items_payload})
+    exec_fingerprints = sorted(
+        {i["execution_fingerprint"] for i in items_payload if i.get("execution_fingerprint")}
+    )
+    spec_by_id = {s.item_id: s for s in manifest.perturbations}
+    eff_expected_fps = expected_fingerprints
+    if (
+        eff_expected_fps is None
+        and store is not None
+        and manifest.schema_version != "1.0"
+        and any(r.decoder_sha256 is not None for r in ok_records)
+    ):
+        eff_expected_fps = store.resolve_expected_fingerprints(manifest)
+    mixed_provenance = False
+    if manifest.schema_version != "1.0":
+        for rec in ok_records:
+            if eff_expected_fps is not None and rec.item_id in eff_expected_fps:
+                if rec.execution_fingerprint != eff_expected_fps[rec.item_id]:
+                    mixed_provenance = True
+                    break
+            else:
+                spec = spec_by_id.get(rec.item_id)
+                if spec is not None and rec.config_fingerprint is not None:
+                    if rec.config_fingerprint != compute_config_fingerprint(manifest, spec):
+                        mixed_provenance = True
+                        break
+                elif rec.execution_fingerprint is not None and rec.config_fingerprint is None:
+                    mixed_provenance = True
+                    break
     cell_lines = sorted(
         {
             f"{i['cell_line']} ({i['cell_line_id']})"
@@ -865,6 +908,8 @@ def _build_report_payload(
         "scale_formula": scale_formula,
         "cell_lines": cell_lines,
         "provenance_summary": ", ".join(provenance_values) if provenance_values else "none",
+        "mixed_provenance": mixed_provenance,
+        "execution_fingerprints": exec_fingerprints,
         "model_id": manifest.model_id,
         "cell_idx": manifest.cell_idx,
         "created_at": manifest.created_at,
@@ -1004,9 +1049,16 @@ def render_report_html(
     *,
     store: RunStore | None = None,
     analysis: dict[str, Any] | None = None,
+    expected_fingerprints: dict[str, str] | None = None,
 ) -> str:
     """Render the complete standalone interactive HTML report string."""
-    payload = _build_report_payload(manifest, records, store=store, analysis=analysis)
+    payload = _build_report_payload(
+        manifest,
+        records,
+        store=store,
+        analysis=analysis,
+        expected_fingerprints=expected_fingerprints,
+    )
     stats = payload["stats"]
     rows_html = _render_table_rows_html(payload["items"])
     data_json = _safe_json_for_script(payload)
@@ -1019,6 +1071,13 @@ def render_report_html(
     notes_esc = html.escape(manifest.notes)
     scale_esc = html.escape(payload["scale_formula"])
     prov_esc = html.escape(payload["provenance_summary"])
+    fp_list = payload.get("execution_fingerprints") or []
+    fp_badge_html = (
+        f'<span>Execution FP: <code>{html.escape(", ".join(fp_list))}</code>'
+        f'{" <strong>(MIXED PROVENANCE)</strong>" if payload.get("mixed_provenance") else ""}</span>'
+        if fp_list
+        else ""
+    )
     cell_line_html = (
         f'<span>Cell Line: <strong>{html.escape(", ".join(payload["cell_lines"]))}</strong></span>'
         if payload["cell_lines"]
@@ -1631,6 +1690,7 @@ def render_report_html(
           <span>Scale: <strong>{scale_esc}</strong></span>
           <span>Control Cell: <strong>#{manifest.cell_idx}</strong></span>
           <span>Provenance: <strong>{prov_esc}</strong></span>
+          {fp_badge_html}
           <span>Model: <strong>{model_esc}</strong></span>
         </div>
       </div>
@@ -2152,7 +2212,9 @@ def render_report_html(
         ? ` · cos(p−c, b−c)=${{Number(item.cos_p_minus_c_vs_b_minus_c).toFixed(3)}}`
         : "";
       const stateTxt = item.parse_state && item.parse_state !== "ok" ? ` · ${{item.parse_state}}` : "";
-      metaEl.textContent = `${{item.modality}} · +${{item.n_up}} / −${{item.n_down}} DEGs · ${{item.provenance_status}}${{cosTxt}}${{stateTxt}}`;
+      const fpTxt = item.execution_fingerprint ? ` · fp:${{item.execution_fingerprint}}` : "";
+      const capTxt = item.at_token_cap ? " · at_token_cap" : (item.finish_reason ? ` · ${{item.finish_reason}}` : "");
+      metaEl.textContent = `${{item.modality}} · +${{item.n_up}} / −${{item.n_down}} DEGs · ${{item.provenance_status}}${{fpTxt}}${{capTxt}}${{cosTxt}}${{stateTxt}}`;
       promptEl.textContent = item.perturbation_text || item.label;
 
       // Sort inspector gene lists dynamically by the active contrast
@@ -2450,7 +2512,8 @@ def render_report_html(
     }});
     document.getElementById("export-csv-btn").addEventListener("click", () => {{
       const cols = [
-        "item_id", "label", "modality", "parse_state", "provenance_status", "n_up", "n_down",
+        "item_id", "label", "modality", "parse_state", "provenance_status", "execution_fingerprint",
+        "finish_reason", "at_token_cap", "n_up", "n_down",
         "max_abs_p_minus_b", "max_abs_lfc", "max_abs_b_minus_c", "l2_p_minus_b",
         "cos_p_minus_c_vs_b_minus_c", "latency_ms",
         "target_program_p_minus_b", "target_program_excl_death_prolif_p_minus_b",
@@ -2508,28 +2571,74 @@ def render_report_html(
 """
 
 
-def generate_report(run_dir: str | Path, *, output_path: str | Path | None = None) -> Path:
-    """Deterministically generate report.html from manifest.json + results.jsonl + vectors/*.npz."""
-    store = RunStore(run_dir)
-    manifest = store.load_manifest()
-    latest = store.load_latest_results(require_valid_vectors=False)
-    ordered_records = [
-        latest[spec.item_id] for spec in manifest.perturbations if spec.item_id in latest
-    ]
-    analysis = analyze_run(store, write_sidecar=False)
-    html_content = render_report_html(manifest, ordered_records, store=store, analysis=analysis)
+def generate_report(
+    run_dir: str | Path,
+    *,
+    output_path: str | Path | None = None,
+    expected_fingerprints: dict[str, str] | None = None,
+    expected_control_digests: dict[str, str] | None = None,
+    allow_mixed_provenance: bool = False,
+) -> Path:
+    """Deterministically generate report.html from one consistent locked manifest+results+NPZ snapshot."""
+    import hashlib
 
-    target = Path(output_path).expanduser().resolve() if output_path else store.report_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".report.", suffix=".html", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(html_content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, target)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    store = RunStore(run_dir)
+    with store.acquire_lock():
+        manifest_bytes_before = store.manifest_path.read_bytes()
+        manifest_sha_before = hashlib.sha256(manifest_bytes_before).hexdigest()
+        manifest = store.load_manifest()
+        eff_fps = expected_fingerprints
+        eff_ctrls = expected_control_digests
+        if manifest.schema_version != "1.0":
+            if eff_fps is None:
+                eff_fps = store.resolve_expected_fingerprints(manifest)
+            if eff_ctrls is None:
+                eff_ctrls = store.resolve_expected_control_digests(manifest)
+
+        latest = store.load_latest_results(
+            require_valid_vectors=False,
+            expected_fingerprints=eff_fps,
+            expected_control_digests=eff_ctrls,
+            allow_mixed_provenance=allow_mixed_provenance,
+        )
+        ordered_records = [
+            latest[spec.item_id] for spec in manifest.perturbations if spec.item_id in latest
+        ]
+        analysis = analyze_run(
+            store,
+            expected_fingerprints=eff_fps,
+            expected_control_digests=eff_ctrls,
+            allow_mixed_provenance=allow_mixed_provenance,
+            records_snapshot=latest,
+            write_sidecar=False,
+        )
+        html_content = render_report_html(
+            manifest,
+            ordered_records,
+            store=store,
+            analysis=analysis,
+            expected_fingerprints=eff_fps,
+        )
+
+        target = Path(output_path).expanduser().resolve() if output_path else store.report_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".report.", suffix=".html", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(html_content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            # Guard against concurrent reinit/reset between snapshot and final atomic publication
+            if not store.manifest_path.is_file():
+                raise RuntimeError("Run manifest disappeared before report publication.")
+            manifest_sha_after = hashlib.sha256(store.manifest_path.read_bytes()).hexdigest()
+            if manifest_sha_after != manifest_sha_before:
+                raise RuntimeError(
+                    "Run manifest changed during report generation; aborting stale report publish."
+                )
+            os.replace(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
     return target

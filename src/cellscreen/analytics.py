@@ -452,6 +452,10 @@ def analyze_run(
     death_signature: LinearSignature = DEFAULT_DEATH_SIGNATURE,
     proliferation_signature: LinearSignature = DEFAULT_PROLIFERATION_SIGNATURE,
     verified_replays: Mapping[str, LegacyReplayResult] | None = None,
+    expected_fingerprints: Mapping[str, str] | None = None,
+    expected_control_digests: Mapping[str, str] | None = None,
+    allow_mixed_provenance: bool = False,
+    records_snapshot: Mapping[str, ScreenResultRecord] | None = None,
     write_sidecar: bool = False,
 ) -> dict[str, Any]:
     """Run offline CPU contrast & linear-program analysis from validated NPZ vectors.
@@ -459,19 +463,30 @@ def analyze_run(
     Provenance truthfulness:
     - ``recorded`` when ``record.vector_sha256`` was persisted at publication time and matched.
     - ``reconstructed`` ONLY when an item has a verified completion replay in ``verified_replays``
-      (or explicitly recorded as ``reconstructed`` on the record).
+      matching both ``item_id`` and ``vector_sha256``.
     - ``unknown`` with ``digest_source="computed_from_disk_unreplayed"`` for digestless legacy
       NPZs that passed structural validation without a completion replay.
     """
     manifest: RunManifest = store.load_manifest()
-    audit = store.audit_storage()
-    latest = store.load_latest_results(require_valid_vectors=True)
+    # Select rows BEFORE filtering invalid vectors so storage_audit accurately reports every
+    # invalid vector archive on the exact same snapshot used for item scoring.
+    selected = (
+        dict(records_snapshot)
+        if records_snapshot is not None
+        else store.load_latest_results(
+            require_valid_vectors=False,
+            expected_fingerprints=expected_fingerprints,
+            expected_control_digests=expected_control_digests,
+            allow_mixed_provenance=allow_mixed_provenance,
+        )
+    )
+    audit = store.audit_storage(records_snapshot=selected)
     ds_info = DATASET_REGISTRY.get(manifest.dataset, {})
     require_sha = manifest.schema_version != "1.0"
 
     item_analyses: dict[str, dict[str, Any]] = {}
     for spec in manifest.perturbations:
-        rec: ScreenResultRecord | None = latest.get(spec.item_id)
+        rec: ScreenResultRecord | None = selected.get(spec.item_id)
         if rec is None or rec.status != "ok":
             continue
         val = store.validate_record_vector(rec, require_sha256=require_sha)

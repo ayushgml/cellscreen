@@ -96,6 +96,7 @@ async def test_stateless_mid_task_agent_handoff_and_report(tmp_path: Path) -> No
         notes="Verifies Agent A -> crash/pause -> Agent B resume -> HTML report.",
         dataset="tahoe",
         cell_idx=0,
+        asset_repo_id="mock/synthetic-test",
         server_url="http://testserver",
         perturbations=[
             PerturbationSpec(

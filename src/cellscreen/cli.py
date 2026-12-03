@@ -42,7 +42,8 @@ from cellscreen.constants import (
     DEFAULT_SERVER_PORT,
     DEFAULT_TEMPERATURE,
 )
-from cellscreen.fanner import run_fanner_sync
+from cellscreen.fanner import AsyncScreenFanner
+from cellscreen.preflight import run_preflight
 from cellscreen.quantize import QuantizationSpec, QuantRecipe, quantize_cellgemma
 from cellscreen.report import generate_report
 from cellscreen.schemas import GenerationConfig, PerturbationSpec, RunManifest, ScreenResultRecord
@@ -135,6 +136,11 @@ def serve_cmd(
         "-m",
         help="Path to PLE-safe MLX checkpoint directory or HF model id",
     ),
+    served_model_name: str | None = typer.Option(
+        None,
+        "--served-model-name",
+        help="Optional model ID advertised on /v1/models (defaults to --model)",
+    ),
     host: str = typer.Option(DEFAULT_SERVER_HOST, "--host"),
     port: int = typer.Option(DEFAULT_SERVER_PORT, "--port", "-p"),
     mock: bool = typer.Option(
@@ -146,9 +152,9 @@ def serve_cmd(
     """Start the thin, stateless local Apple MLX inference server."""
     console.print(
         f"[bold cyan]CellScreen Server[/bold cyan] listening on http://{host}:{port} "
-        f"([bold]{'mock' if mock else 'mlx'}[/bold] backend · model={model})"
+        f"([bold]{'mock' if mock else 'mlx'}[/bold] backend · model={served_model_name or model})"
     )
-    run_server(model, host=host, port=port, mock=mock)
+    run_server(model, served_model_name=served_model_name, host=host, port=port, mock=mock)
 
 
 def _try_json_dict(resp: httpx.Response) -> dict | None:
@@ -265,6 +271,16 @@ def init_cmd(
     temperature: float | None = typer.Option(None, "--temperature"),
     max_tokens: int | None = typer.Option(None, "--max-tokens"),
     overwrite: bool = typer.Option(False, "--overwrite"),
+    reset_results: bool = typer.Option(
+        False,
+        "--reset-results",
+        help="With --overwrite, clear existing results.jsonl and vectors/*.npz cleanly under lock",
+    ),
+    archive_existing: bool = typer.Option(
+        False,
+        "--archive-existing",
+        help="With --overwrite, move existing run artifacts into _archive/<timestamp>/",
+    ),
 ) -> None:
     """Initialize a self-contained stateless CellScreen run directory (manifest.json + results.jsonl)."""
     if (spec_file is None) == (example is None):
@@ -317,11 +333,72 @@ def init_cmd(
         raise typer.BadParameter(f"Unknown dataset '{manifest.dataset}'. Choose from: {valid}")
 
     store = RunStore(run_dir)
-    store.init(manifest, overwrite=overwrite)
+    store.init(
+        manifest,
+        overwrite=overwrite,
+        reset_results=reset_results,
+        archive_existing=archive_existing,
+    )
     console.print(
         f"[green]Initialized run[/green] [bold]{manifest.run_id}[/bold] at {store.run_dir} "
         f"({len(manifest.perturbations)} perturbations, dataset={manifest.dataset})."
     )
+
+
+@app.command("preflight")
+def preflight_cmd(
+    run_dir: Path = typer.Argument(..., help="Run directory containing manifest.json"),
+    server_url: str | None = typer.Option(None, "--server-url", help="Override server URL"),
+    max_model_len: int | None = typer.Option(
+        None,
+        "--max-model-len",
+        help="Explicit context length limit (e.g. 12992 for 24 GB L4 vLLM)",
+    ),
+    tokenizer: str | None = typer.Option(
+        None,
+        "--tokenizer",
+        help="Local checkpoint dir, tokenizer.json path, or HF repo id (weights are never loaded)",
+    ),
+    probe_server: bool = typer.Option(
+        True,
+        "--probe-server/--no-probe-server",
+        help="Send a 1-token /v1/completions wire-compatibility probe",
+    ),
+    no_top_k: bool = typer.Option(
+        False,
+        "--no-top-k",
+        help="Omit top_k in wire probe (for strict OpenAI proxies)",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON for coding agents"),
+) -> None:
+    """Run tokenizer-only context-limit (4,800/4,801), wire-field, and PLE RAM preflight checks."""
+    report = run_preflight(
+        run_dir,
+        server_url=server_url,
+        max_model_len=max_model_len,
+        tokenizer_ref=tokenizer,
+        probe_server=probe_server,
+        send_top_k=False if no_top_k else None,
+    )
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        status_str = "[green]PASS[/green]" if report.passed else "[red]FAIL[/red]"
+        max_prompt = max((i.prompt_tokens for i in report.items), default=0)
+        lines = [
+            f"[bold]Preflight:[/bold] {status_str} (run={report.run_id}, dataset={report.dataset})",
+            f"[bold]Backend:[/bold] {report.backend} · wire_probe={report.wire_probe_status}",
+            f"[bold]Context:[/bold] max_model_len={report.max_model_len} ({report.max_model_len_source}) · max_prompt_tokens={max_prompt}",
+            f"[bold]Tokenizer:[/bold] {report.tokenizer_source}",
+            f"[bold]Local RAM / PLE:[/bold] {report.local_ram_gb} GB → {report.recommended_ple_recipe}",
+        ]
+        for w in report.warnings:
+            lines.append(f"[yellow]Warning:[/yellow] {w}")
+        for e in report.errors:
+            lines.append(f"[red]Error:[/red] {e}")
+        console.print(Panel.fit("\n".join(lines), title="CellScreen Preflight"))
+    if not report.passed:
+        raise typer.Exit(code=1)
 
 
 @app.command("run")
@@ -330,6 +407,16 @@ def run_cmd(
     server_url: str | None = typer.Option(None, "--server-url", help="Override MLX server URL"),
     concurrency: int = typer.Option(DEFAULT_CONCURRENCY, "--concurrency", "-c", min=1),
     retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry previously failed items"),
+    allow_mixed_provenance: bool = typer.Option(
+        False,
+        "--allow-mixed-provenance",
+        help="Reuse valid prior completions even if execution_fingerprint changed",
+    ),
+    no_top_k: bool = typer.Option(
+        False,
+        "--no-top-k",
+        help="Omit top_k from /v1/completions payloads for strict OpenAI proxies",
+    ),
     limit: int | None = typer.Option(None, "--limit", help="Process at most N pending perturbations"),
     timeout: float = typer.Option(
         DEFAULT_REQUEST_TIMEOUT_S, "--timeout", help="Per-request HTTP timeout in seconds"
@@ -337,21 +424,21 @@ def run_cmd(
     no_report: bool = typer.Option(False, "--no-report", help="Skip regenerating report.html after run"),
 ) -> None:
     """Statelessly run or resume pending perturbations in a run directory and update report.html."""
-    store = RunStore(run_dir)
-    pre = store.status()
-    pending = store.pending_perturbations(retry_errors=retry_errors)
-    if limit is not None:
-        pending = pending[:limit]
+    import asyncio
 
-    if not pending:
-        console.print(
-            f"[green]Run '{pre.run_id}' already complete[/green] "
-            f"({pre.completed}/{pre.total} ok, {pre.failed} failed)."
-        )
-        if not no_report:
-            report_path = generate_report(run_dir)
-            console.print(f"[cyan]Report ready:[/cyan] {report_path}")
-        return
+    store = RunStore(run_dir)
+    manifest = store.load_manifest()
+    total_est = len(manifest.perturbations)
+    if limit is not None:
+        total_est = min(total_est, limit)
+
+    fanner = AsyncScreenFanner(
+        store,
+        server_url=server_url,
+        concurrency=concurrency,
+        timeout_s=timeout,
+        send_top_k=False if no_top_k else None,
+    )
 
     with Progress(
         SpinnerColumn(),
@@ -361,24 +448,24 @@ def run_cmd(
         TimeElapsedColumn(),
         console=console,
     ) as progress:
-        task_id = progress.add_task(f"Screening {pre.run_id}", total=len(pending))
+        task_id = progress.add_task(f"Screening {manifest.run_id}", total=max(1, total_est))
 
         def _on_progress(rec: ScreenResultRecord, done: int, total: int) -> None:
             tag = "[green]OK[/green]" if rec.status == "ok" else "[red]ERR[/red]"
             progress.update(
                 task_id,
+                total=total,
                 completed=done,
                 description=f"{tag} {rec.label[:34]} (+{rec.n_up}/−{rec.n_down})",
             )
 
-        summary = run_fanner_sync(
-            run_dir,
-            server_url=server_url,
-            concurrency=concurrency,
-            retry_errors=retry_errors,
-            limit=limit,
-            timeout_s=timeout,
-            on_progress=_on_progress,
+        summary = asyncio.run(
+            fanner.run(
+                retry_errors=retry_errors,
+                limit=limit,
+                allow_mixed_provenance=allow_mixed_provenance,
+                on_progress=_on_progress,
+            )
         )
 
     console.print(
@@ -386,23 +473,35 @@ def run_cmd(
         f"{summary.failed} failed, {summary.pending} pending."
     )
     if not no_report:
-        report_path = generate_report(run_dir)
+        selected_fps = getattr(fanner, "_last_expected_fingerprints", None)
+        selected_ctrls = getattr(fanner, "_last_expected_control_digests", None)
+        report_path = generate_report(
+            run_dir,
+            expected_fingerprints=selected_fps if manifest.schema_version != "1.0" else None,
+            expected_control_digests=selected_ctrls if manifest.schema_version != "1.0" else None,
+            allow_mixed_provenance=allow_mixed_provenance,
+        )
         console.print(f"[cyan]Interactive HTML report:[/cyan] {report_path}")
 
 
 @app.command("status")
 def status_cmd(
     run_dir: Path = typer.Argument(..., help="Run directory to inspect"),
+    allow_mixed_provenance: bool = typer.Option(
+        False,
+        "--allow-mixed-provenance",
+        help="Include valid prior completions from other execution fingerprints",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
     """Statelessly inspect a run directory's exact progress from disk."""
     store = RunStore(run_dir)
-    summary = store.status()
+    summary = store.status(allow_mixed_provenance=allow_mixed_provenance)
     if as_json:
         typer.echo(summary.model_dump_json(indent=2))
         return
 
-    latest = store.load_latest_results()
+    latest = store.load_latest_results(allow_mixed_provenance=allow_mixed_provenance)
     console.print(
         Panel.fit(
             f"[bold]Run ID:[/bold] {summary.run_id}\n"
@@ -441,9 +540,18 @@ def status_cmd(
 def report_cmd(
     run_dir: Path = typer.Argument(..., help="Run directory containing manifest.json + results.jsonl"),
     output: Path | None = typer.Option(None, "--output", "-o", help="Custom output HTML path"),
+    allow_mixed_provenance: bool = typer.Option(
+        False,
+        "--allow-mixed-provenance",
+        help="Include valid prior completions from other execution fingerprints",
+    ),
 ) -> None:
     """Regenerate the self-contained interactive HTML report for a run directory."""
-    path = generate_report(run_dir, output_path=output)
+    path = generate_report(
+        run_dir,
+        output_path=output,
+        allow_mixed_provenance=allow_mixed_provenance,
+    )
     console.print(f"[green]Generated interactive report:[/green] {path}")
 
 

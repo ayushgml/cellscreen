@@ -18,11 +18,14 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -32,6 +35,10 @@ from cellscreen.schemas import (
     RunManifest,
     RunStatusSummary,
     ScreenResultRecord,
+    compute_condition_digest,
+    compute_config_fingerprint,
+    compute_execution_fingerprint,
+    validate_safe_item_id,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +49,7 @@ MANIFEST_FILENAME = "manifest.json"
 RESULTS_FILENAME = "results.jsonl"
 REPORT_FILENAME = "report.html"
 ANALYSIS_FILENAME = "analysis.json"
+TELEMETRY_FILENAME = "telemetry.json"
 VECTORS_DIRNAME = "vectors"
 LOCK_FILENAME = ".run.lock"
 
@@ -251,15 +259,15 @@ def validate_vector_archive(
             n_genes=n_genes,
             error="Gene ordering digest does not match manifest expected_genes_sha256",
         )
-    if expected_genes is None and expected_genes_sha256 is None and trusted_control_genes is not None:
+    if trusted_control_genes is not None:
         ctrl_upper = [g.upper() for g in trusted_control_genes]
-        if len(decoded_genes) == len(ctrl_upper) and decoded_genes != ctrl_upper:
+        if decoded_genes != ctrl_upper:
             return VectorValidationResult(
                 is_valid=False,
                 path=path,
                 sha256=actual_sha,
                 n_genes=n_genes,
-                error="Gene membership or ordering does not match cached control cell gene list",
+                error="Gene membership, length, or ordering does not match trusted control gene list",
             )
 
     ctrl_f = converted["ctrl_expr"]
@@ -310,21 +318,69 @@ def validate_vector_archive(
     )
 
 
+def validate_control_pins(
+    item_id: str,
+    *,
+    spec_control_digest: str | None,
+    manifest_control_pack_sha256: str | None,
+    actual_control_digest: str | None,
+) -> str | None:
+    """Validate every populated control pin independently against each other and the loaded control."""
+    if (
+        spec_control_digest is not None
+        and manifest_control_pack_sha256 is not None
+        and spec_control_digest != manifest_control_pack_sha256
+    ):
+        raise ValueError(
+            f"Control digest pin conflict for '{item_id}': "
+            f"spec.control_digest={spec_control_digest} != "
+            f"manifest.control_pack_sha256={manifest_control_pack_sha256}."
+        )
+    if actual_control_digest is not None:
+        if spec_control_digest is not None and actual_control_digest != spec_control_digest:
+            raise ValueError(
+                f"Control digest pin mismatch for '{item_id}': "
+                f"pinned spec.control_digest={spec_control_digest}, loaded control={actual_control_digest}."
+            )
+        if (
+            manifest_control_pack_sha256 is not None
+            and actual_control_digest != manifest_control_pack_sha256
+        ):
+            raise ValueError(
+                f"Control digest pin mismatch for '{item_id}': "
+                f"pinned manifest.control_pack_sha256={manifest_control_pack_sha256}, "
+                f"loaded control={actual_control_digest}."
+            )
+    return spec_control_digest or manifest_control_pack_sha256 or actual_control_digest
+
+
 class RunStore:
     """Stateless reader/writer over a self-contained CellScreen run directory."""
 
     def __init__(self, run_dir: str | Path) -> None:
         self.run_dir = Path(run_dir).expanduser().resolve()
-        self._cached_control_genes: dict[tuple[str, int], list[str] | None] = {}
+        self._cached_control_genes: dict[tuple[str | None, str | None, str, int], list[str] | None] = {}
 
-    def _get_offline_control_genes(self, dataset: str, cell_idx: int) -> list[str] | None:
-        key = (dataset, cell_idx)
+    def _get_offline_control_genes(
+        self,
+        dataset: str,
+        cell_idx: int,
+        *,
+        asset_repo_id: str | None = None,
+        revision: str | None = None,
+    ) -> list[str] | None:
+        key = (asset_repo_id, revision, dataset, cell_idx)
         if key in self._cached_control_genes:
             return self._cached_control_genes[key]
         try:
             from cellscreen.assets import CellGemmaAssetManager
 
-            am = CellGemmaAssetManager(local_files_only=True)
+            kwargs: dict[str, Any] = {"local_files_only": True}
+            if asset_repo_id is not None:
+                kwargs["model_id"] = asset_repo_id
+            if revision is not None:
+                kwargs["revision"] = revision
+            am = CellGemmaAssetManager(**kwargs)
             cell = am.load_control_cell(dataset, cell_idx)
             genes = list(cell.genes)
         except Exception:  # noqa: BLE001
@@ -349,6 +405,10 @@ class RunStore:
         return self.run_dir / ANALYSIS_FILENAME
 
     @property
+    def telemetry_path(self) -> Path:
+        return self.run_dir / TELEMETRY_FILENAME
+
+    @property
     def vectors_dir(self) -> Path:
         return self.run_dir / VECTORS_DIRNAME
 
@@ -359,24 +419,103 @@ class RunStore:
     def exists(self) -> bool:
         return self.manifest_path.is_file()
 
-    def init(self, manifest: RunManifest, *, overwrite: bool = False) -> RunManifest:
-        """Create a new run directory and atomically write manifest.json."""
+    def init(
+        self,
+        manifest: RunManifest,
+        *,
+        overwrite: bool = False,
+        reset_results: bool = False,
+        archive_existing: bool = False,
+    ) -> RunManifest:
+        """Create a new run directory and atomically write manifest.json under `.run.lock`.
+
+        When ``overwrite=True`` and existing results or vector archives are present, callers
+        must explicitly choose ``reset_results=True`` or ``archive_existing=True`` so stale
+        results cannot silently collide with a new manifest.
+        """
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.vectors_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.manifest_path.exists() and not overwrite:
-            raise FileExistsError(
-                f"Run manifest already exists at {self.manifest_path}. "
-                "Use overwrite=True or pick a new run directory."
+        with self.acquire_lock():
+            has_manifest = self.manifest_path.exists()
+            has_results = self.results_path.is_file() and self.results_path.stat().st_size > 0
+            has_vectors = self.vectors_dir.is_dir() and any(self.vectors_dir.rglob("*.npz"))
+            has_sidecars = any(
+                p.exists() for p in (self.report_path, self.analysis_path, self.telemetry_path)
             )
+            has_existing_state = has_results or has_vectors or has_sidecars
 
-        self._atomic_write_text(
-            self.manifest_path,
-            manifest.model_dump_json(indent=2) + "\n",
-        )
-        if not self.results_path.exists():
-            self.results_path.touch()
-        return manifest
+            if has_manifest and not overwrite:
+                raise FileExistsError(
+                    f"Run manifest already exists at {self.manifest_path}. "
+                    "Use overwrite=True (with reset_results=True or archive_existing=True) "
+                    "or pick a new run directory."
+                )
+
+            # Guard against existing artifacts even if manifest.json was removed/interrupted mid-archive
+            if has_existing_state and not (reset_results or archive_existing):
+                raise RuntimeError(
+                    f"Existing results, vector archives, or sidecars found in {self.run_dir}. "
+                    "Pass --reset-results or --archive-existing (with --overwrite if manifest exists)."
+                )
+
+            if archive_existing and (has_manifest or has_existing_state):
+                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+                archive_dir = self.run_dir / "_archive" / stamp
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                # Move data & sidecars FIRST, and manifest.json LAST so an interrupted archive remains recoverable
+                for p in (
+                    self.results_path,
+                    self.report_path,
+                    self.analysis_path,
+                    self.telemetry_path,
+                ):
+                    if p.exists():
+                        shutil.move(str(p), str(archive_dir / p.name))
+                if self.vectors_dir.is_dir() and any(self.vectors_dir.iterdir()):
+                    shutil.move(str(self.vectors_dir), str(archive_dir / VECTORS_DIRNAME))
+                if self.manifest_path.exists():
+                    shutil.move(str(self.manifest_path), str(archive_dir / self.manifest_path.name))
+            elif reset_results:
+                # Verify vectors_dir is strictly inside run_dir (not a symlink escape) before unlinking
+                run_root = self.run_dir.resolve()
+                if self.vectors_dir.exists() or self.vectors_dir.is_symlink():
+                    vec_resolved = self.vectors_dir.resolve()
+                    if self.vectors_dir.is_symlink() or (
+                        vec_resolved != run_root and run_root not in vec_resolved.parents
+                    ):
+                        raise ValueError(
+                            f"Refusing to reset unsafe vectors directory outside run root: {self.vectors_dir}"
+                        )
+                    if self.vectors_dir.is_dir():
+                        for npz in sorted(self.vectors_dir.rglob("*.npz")):
+                            if npz.is_symlink():
+                                # Unlink symlink entries directly without following/touching targets
+                                npz.unlink()
+                                continue
+                            npz_res = npz.resolve()
+                            if vec_resolved in npz_res.parents:
+                                npz.unlink()
+                        # Prune empty nested directories inside vectors_dir (bottom-up)
+                        for sub in sorted(
+                            (p for p in self.vectors_dir.rglob("*") if p.is_dir() and not p.is_symlink()),
+                            key=lambda p: len(p.parts),
+                            reverse=True,
+                        ):
+                            sub_res = sub.resolve()
+                            if vec_resolved in sub_res.parents and not any(sub.iterdir()):
+                                sub.rmdir()
+                self._atomic_write_text(self.results_path, "")
+                for sidecar in (self.report_path, self.analysis_path, self.telemetry_path):
+                    if sidecar.exists():
+                        sidecar.unlink()
+
+            self.vectors_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write_text(
+                self.manifest_path,
+                manifest.model_dump_json(indent=2) + "\n",
+            )
+            if not self.results_path.exists():
+                self.results_path.touch()
+            return manifest
 
     def load_manifest(self) -> RunManifest:
         if not self.manifest_path.is_file():
@@ -390,14 +529,14 @@ class RunStore:
     def _parse_results_lines(
         self,
     ) -> tuple[list[ScreenResultRecord], list[int], int | None]:
-        """Parse results.jsonl by physical LF lines (preserving CR, U+2028, U+2029 inside JSON)."""
+        """Parse results.jsonl by raw physical LF lines so torn UTF-8 tails never break earlier rows."""
         if not self.results_path.is_file():
             return [], [], None
-        # Read with newline="" so bare CR inside JSON whitespace is NOT translated into LF
-        with self.results_path.open("r", encoding="utf-8", newline="") as fh:
-            raw_text = fh.read()
-        raw_lines = [line.rstrip("\r") for line in raw_text.split("\n")]
-        non_empty = [(idx + 1, line.strip()) for idx, line in enumerate(raw_lines) if line.strip()]
+        raw_bytes = self.results_path.read_bytes()
+        raw_lines = [line.rstrip(b"\r") for line in raw_bytes.split(b"\n")]
+        non_empty = [
+            (idx + 1, line.strip()) for idx, line in enumerate(raw_lines) if line.strip()
+        ]
         if not non_empty:
             return [], [], None
 
@@ -406,9 +545,10 @@ class RunStore:
         truncated_tail: int | None = None
         last_pos = len(non_empty) - 1
 
-        for pos, (line_no, line) in enumerate(non_empty):
+        for pos, (line_no, line_bytes) in enumerate(non_empty):
             try:
-                records.append(ScreenResultRecord.model_validate_json(line))
+                line_str = line_bytes.decode("utf-8")
+                records.append(ScreenResultRecord.model_validate_json(line_str))
             except Exception:  # noqa: BLE001
                 if pos == last_pos:
                     truncated_tail = line_no
@@ -433,12 +573,23 @@ class RunStore:
         item_id: str,
         *,
         record: ScreenResultRecord | None = None,
+        require_vector_file: bool | None = None,
     ) -> Path:
-        """Resolve an item's NPZ archive strictly inside vectors/ for both vector_file and item_id."""
+        """Resolve an item's NPZ archive strictly inside vectors/ (requiring vector_file on v1.1+)."""
         if record is not None and record.vector_file:
             return self._ensure_inside_vectors_dir(
                 self.run_dir / record.vector_file,
                 record.vector_file,
+            )
+        strict_v11 = (
+            require_vector_file
+            if require_vector_file is not None
+            else (self.exists() and self.load_manifest().schema_version != "1.0")
+        )
+        if strict_v11:
+            raise ValueError(
+                f"Missing required record.vector_file for v1.1+ item '{item_id}' "
+                "(legacy vectors/<item_id>.npz fallback is disabled for v1.1+)"
             )
         if not item_id or "/" in item_id or "\\" in item_id or ".." in item_id:
             raise ValueError(f"Unsafe item_id for vector lookup: {item_id!r}")
@@ -447,58 +598,260 @@ class RunStore:
             item_id,
         )
 
+    def resolve_expected_control_digests(self, manifest: RunManifest) -> dict[str, str]:
+        """Resolve per-item expected control digests from explicit manifest pins or cached offline controls."""
+        if manifest.schema_version == "1.0":
+            return {}
+        resolved: dict[str, str] = {}
+        try:
+            from cellscreen.assets import CellGemmaAssetManager
+
+            am = CellGemmaAssetManager(
+                model_id=manifest.effective_asset_repo_id(),
+                revision=manifest.asset_revision,
+                local_files_only=True,
+            )
+        except Exception:  # noqa: BLE001
+            am = None
+
+        cell_digests: dict[int, str | None] = {}
+        for spec in manifest.perturbations:
+            actual_ctrl: str | None = None
+            if am is not None:
+                cidx = spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
+                if cidx not in cell_digests:
+                    try:
+                        cell = am.load_control_cell(manifest.dataset, cidx)
+                        cell_digests[cidx] = cell.compute_digest()
+                    except Exception:  # noqa: BLE001
+                        cell_digests[cidx] = None
+                actual_ctrl = cell_digests[cidx]
+            ctrl_sha = validate_control_pins(
+                spec.item_id,
+                spec_control_digest=spec.control_digest,
+                manifest_control_pack_sha256=manifest.control_pack_sha256,
+                actual_control_digest=actual_ctrl,
+            )
+            if ctrl_sha is not None:
+                resolved[spec.item_id] = ctrl_sha
+        return resolved
+
+    def resolve_expected_fingerprints(
+        self,
+        manifest: RunManifest,
+    ) -> dict[str, str] | None:
+        """Attempt per-item offline resolution of exact execution_fingerprints from cached assets.
+
+        Validates control pins first (independently of decoder availability) and resolves each
+        item independently regardless of historical row fields.
+        """
+        if manifest.schema_version == "1.0":
+            return None
+        resolved_ctrls = self.resolve_expected_control_digests(manifest)
+        try:
+            from cellscreen.assets import CellGemmaAssetManager
+
+            am = CellGemmaAssetManager(
+                model_id=manifest.effective_asset_repo_id(),
+                revision=manifest.asset_revision,
+                local_files_only=True,
+            )
+            digests = am.load_decoder_digests(
+                manifest.dataset,
+                tokenizer_model_id=manifest.model_id,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+        fps: dict[str, str] = {}
+        for spec in manifest.perturbations:
+            ctrl_sha = resolved_ctrls.get(spec.item_id)
+            if ctrl_sha is None:
+                continue
+            fps[spec.item_id] = compute_execution_fingerprint(
+                manifest,
+                spec,
+                decoder_sha256=digests.get("decoder_sha256"),
+                mean_delta_sha256=digests.get("mean_delta_sha256"),
+                control_sha256=ctrl_sha,
+                tokenizer_sha256=digests.get("tokenizer_sha256"),
+                asset_revision=digests.get("asset_revision"),
+            )
+        return fps or None
+
     def validate_record_vector(
         self,
         record: ScreenResultRecord,
         *,
         require_sha256: bool = False,
         expected_genes: list[str] | None = None,
+        trusted_control_genes: list[str] | None = None,
         tol: float = 1e-6,
     ) -> VectorValidationResult:
         """Validate the NPZ archive referenced by one ScreenResultRecord."""
+        manifest = self.load_manifest() if self.exists() else None
+        is_v11 = bool(manifest is not None and manifest.schema_version != "1.0")
         try:
-            path = self.resolve_vector_path(record.item_id, record=record)
+            path = self.resolve_vector_path(
+                record.item_id,
+                record=record,
+                require_vector_file=is_v11,
+            )
         except ValueError as exc:
             return VectorValidationResult(is_valid=False, path=self.vectors_dir, error=str(exc))
 
-        if require_sha256 and not record.vector_sha256:
+        if (require_sha256 or is_v11) and not record.vector_sha256:
             return VectorValidationResult(
                 is_valid=False,
                 path=path,
                 error="Missing vector_sha256 on v1.1+ record",
             )
-        manifest_genes_sha: str | None = None
-        trusted_genes: list[str] | None = None
-        if self.exists():
-            manifest = self.load_manifest()
-            manifest_genes_sha = manifest.expected_genes_sha256
-        if expected_genes is None and manifest_genes_sha is None:
-            trusted_genes = self._get_offline_control_genes(record.dataset, record.cell_idx)
+        manifest_genes_sha = manifest.expected_genes_sha256 if manifest is not None else None
+        effective_genes_sha = manifest_genes_sha or record.gene_order_sha256
+        if (
+            manifest_genes_sha is not None
+            and record.gene_order_sha256 is not None
+            and manifest_genes_sha != record.gene_order_sha256
+        ):
+            return VectorValidationResult(
+                is_valid=False,
+                path=path,
+                error="Record gene_order_sha256 conflicts with manifest expected_genes_sha256",
+            )
+        # Always enforce trusted control gene order from the applicable control source whenever
+        # available — NEVER drop trusted_control_genes on conflict with manifest/record digests!
+        eff_trusted_genes = trusted_control_genes
+        if eff_trusted_genes is None and expected_genes is None:
+            asset_repo = manifest.effective_asset_repo_id() if manifest is not None else None
+            asset_rev = manifest.asset_revision if manifest is not None else None
+            offline_genes = self._get_offline_control_genes(
+                record.dataset,
+                record.cell_idx,
+                asset_repo_id=asset_repo,
+                revision=asset_rev,
+            )
+            if offline_genes is not None:
+                eff_trusted_genes = offline_genes
 
         return validate_vector_archive(
             path,
             expected_genes=expected_genes,
-            expected_genes_sha256=manifest_genes_sha,
-            trusted_control_genes=trusted_genes,
+            expected_genes_sha256=effective_genes_sha,
+            trusted_control_genes=eff_trusted_genes,
             expected_sha256=record.vector_sha256,
             tol=tol,
         )
+
+    def _record_matches_execution(
+        self,
+        rec: ScreenResultRecord,
+        *,
+        manifest: RunManifest | None,
+        spec_map: Mapping[str, PerturbationSpec],
+        expected_fingerprints: Mapping[str, str] | None,
+        expected_control_digests: Mapping[str, str] | None,
+        allow_mixed_provenance: bool,
+    ) -> bool:
+        if manifest is not None and rec.item_id not in spec_map:
+            # Enforce active manifest membership so removed items never leak into results/tables/handoff
+            return False
+        spec = spec_map.get(rec.item_id)
+        is_v11 = bool(manifest is not None and manifest.schema_version != "1.0")
+
+        # On v1.1+, ALWAYS require:
+        # 1. Non-null execution_fingerprint (so mixed reports can always display exact provenance)
+        # 2. Matching canonical condition_sha256
+        # 3. Matching resolved control identity (even under allow_mixed_provenance)
+        exp_ctrl: str | None = None
+        if is_v11 and manifest is not None and spec is not None:
+            if not rec.execution_fingerprint:
+                return False
+            exp_cond = compute_condition_digest(manifest, spec)
+            if rec.condition_sha256 != exp_cond:
+                return False
+            exp_ctrl = (
+                expected_control_digests.get(rec.item_id)
+                if expected_control_digests is not None
+                else None
+            ) or spec.control_digest or manifest.control_pack_sha256
+            if exp_ctrl is not None and rec.control_sha256 != exp_ctrl:
+                return False
+
+        # Reserve exact-match early return strictly for a verified execution_fingerprint match.
+        has_verified_exec_fp = (
+            expected_fingerprints is not None
+            and rec.item_id in expected_fingerprints
+            and rec.execution_fingerprint == expected_fingerprints[rec.item_id]
+        )
+        if has_verified_exec_fp:
+            return True
+
+        if not allow_mixed_provenance:
+            if expected_fingerprints is not None and rec.item_id in expected_fingerprints:
+                return False
+            if is_v11 and manifest is not None and spec is not None:
+                exp_cfg = compute_config_fingerprint(manifest, spec)
+                return bool(
+                    rec.config_fingerprint == exp_cfg and rec.execution_fingerprint is not None
+                )
+            return True
+
+        # Cross-execution / config-only reuse under allow_mixed_provenance strictly requires a
+        # valid 'ok' record AND (on v1.1+) a non-null verified control digest match.
+        if rec.status != "ok":
+            return False
+        if is_v11:
+            return bool(
+                rec.execution_fingerprint
+                and exp_ctrl is not None
+                and rec.control_sha256 is not None
+                and rec.control_sha256 == exp_ctrl
+            )
+        return True
 
     def load_latest_results(
         self,
         *,
         require_valid_vectors: bool = False,
+        expected_fingerprints: Mapping[str, str] | None = None,
+        expected_control_digests: Mapping[str, str] | None = None,
+        allow_mixed_provenance: bool = False,
     ) -> dict[str, ScreenResultRecord]:
-        """Return deduplicated latest record per item_id (valid 'ok' records stick over errors)."""
+        """Return deduplicated latest record per item_id filtered by active execution provenance.
+
+        When ``expected_fingerprints`` is supplied (or resolved offline from cached assets) and
+        ``allow_mixed_provenance=False``, only matching ``ok`` records satisfy completion—allowing
+        ``full-cap -> short-cap -> full-cap`` resume to find each fingerprint's immutable NPZ
+        without overwriting prior executions.
+        """
+        manifest = self.load_manifest() if self.exists() else None
+        spec_map = {s.item_id: s for s in manifest.perturbations} if manifest is not None else {}
+        require_sha = bool(manifest is not None and manifest.schema_version != "1.0")
+        raw_recs = self.load_results_raw()
+        eff_fps = expected_fingerprints
+        eff_ctrls = expected_control_digests
+        if manifest is not None and manifest.schema_version != "1.0":
+            if eff_fps is None:
+                eff_fps = self.resolve_expected_fingerprints(manifest)
+            if eff_ctrls is None:
+                eff_ctrls = self.resolve_expected_control_digests(manifest)
+
         latest: dict[str, ScreenResultRecord] = {}
-        for rec in self.load_results_raw():
+        for rec in raw_recs:
+            if not self._record_matches_execution(
+                rec,
+                manifest=manifest,
+                spec_map=spec_map,
+                expected_fingerprints=eff_fps,
+                expected_control_digests=eff_ctrls,
+                allow_mixed_provenance=allow_mixed_provenance,
+            ):
+                continue
             prev = latest.get(rec.item_id)
             if prev is None or prev.status != "ok" or rec.status == "ok":
                 latest[rec.item_id] = rec
         if not require_valid_vectors:
             return latest
-        manifest = self.load_manifest() if self.exists() else None
-        require_sha = bool(manifest is not None and manifest.schema_version != "1.0")
         filtered: dict[str, ScreenResultRecord] = {}
         for item_id, rec in latest.items():
             if rec.status == "ok":
@@ -508,7 +861,11 @@ class RunStore:
             filtered[item_id] = rec
         return filtered
 
-    def audit_storage(self) -> StorageAuditResult:
+    def audit_storage(
+        self,
+        *,
+        records_snapshot: Mapping[str, ScreenResultRecord] | None = None,
+    ) -> StorageAuditResult:
         """Audit results.jsonl line integrity, NPZ validity, and orphaned vector archives."""
         records, malformed_middle, truncated_tail = self._parse_results_lines()
         manifest = self.load_manifest() if self.exists() else None
@@ -518,13 +875,21 @@ class RunStore:
         invalid_vectors: dict[str, str] = {}
 
         for rec in records:
-            if rec.vector_file or rec.status == "ok":
+            if rec.vector_file or (rec.status == "ok" and not require_sha):
                 try:
-                    referenced_paths.add(self.resolve_vector_path(rec.item_id, record=rec))
+                    referenced_paths.add(
+                        self.resolve_vector_path(
+                            rec.item_id, record=rec, require_vector_file=require_sha
+                        )
+                    )
                 except ValueError:
                     pass
 
-        latest = self.load_latest_results(require_valid_vectors=False)
+        latest = (
+            dict(records_snapshot)
+            if records_snapshot is not None
+            else self.load_latest_results(require_valid_vectors=False)
+        )
         for item_id, rec in latest.items():
             if rec.status == "ok":
                 val = self.validate_record_vector(rec, require_sha256=require_sha)
@@ -533,7 +898,7 @@ class RunStore:
 
         orphans: list[str] = []
         if self.vectors_dir.is_dir():
-            for npz in sorted(self.vectors_dir.glob("*.npz")):
+            for npz in sorted(self.vectors_dir.rglob("*.npz")):
                 if npz.resolve() not in referenced_paths:
                     orphans.append(str(npz.relative_to(self.run_dir)))
 
@@ -550,6 +915,9 @@ class RunStore:
         *,
         retry_errors: bool = False,
         validate_vectors: bool = True,
+        expected_fingerprints: Mapping[str, str] | None = None,
+        expected_control_digests: Mapping[str, str] | None = None,
+        allow_mixed_provenance: bool = False,
     ) -> list[PerturbationSpec]:
         """Compute exact remaining perturbations from disk state alone.
 
@@ -558,7 +926,12 @@ class RunStore:
         suppressed.
         """
         manifest = self.load_manifest()
-        latest = self.load_latest_results(require_valid_vectors=False)
+        latest = self.load_latest_results(
+            require_valid_vectors=False,
+            expected_fingerprints=expected_fingerprints,
+            expected_control_digests=expected_control_digests,
+            allow_mixed_provenance=allow_mixed_provenance,
+        )
         require_sha = manifest.schema_version != "1.0"
         pending: list[PerturbationSpec] = []
         for spec in manifest.perturbations:
@@ -592,6 +965,32 @@ class RunStore:
             fh.flush()
             os.fsync(fh.fileno())
 
+    def allocate_immutable_vector_path(
+        self,
+        item_id: str,
+        execution_fingerprint: str,
+    ) -> str:
+        """Allocate a collision-free immutable vector path `vectors/<item_id>__<fp[:12]>_<seq>.npz`.
+
+        Reserves both existing files on disk AND every historical `vector_file` recorded in
+        `results.jsonl` so a previously published filename is never reissued even if deleted.
+        """
+        safe_id = validate_safe_item_id(item_id)
+        fp_tag = re.sub(r"[^a-zA-Z0-9]", "", execution_fingerprint)[:12] or "nofp"
+        self.vectors_dir.mkdir(parents=True, exist_ok=True)
+        historical_rels: set[str] = set()
+        if self.results_path.is_file():
+            for rec in self.load_results_raw():
+                if rec.vector_file:
+                    historical_rels.add(str(Path(rec.vector_file)))
+        for seq in range(1, 10000):
+            rel = f"{VECTORS_DIRNAME}/{safe_id}__{fp_tag}_{seq:03d}.npz"
+            candidate = self._ensure_inside_vectors_dir(self.run_dir / rel, rel)
+            norm_rel = str(candidate.relative_to(self.run_dir))
+            if not candidate.exists() and not candidate.is_symlink() and norm_rel not in historical_rels:
+                return norm_rel
+        raise RuntimeError(f"Exhausted immutable vector sequence numbers for {safe_id}__{fp_tag}")
+
     def save_vectors_with_digest(
         self,
         item_id: str,
@@ -602,16 +1001,29 @@ class RunStore:
         predicted_lfc: np.ndarray,
         *,
         rel_path: str | None = None,
+        allow_overwrite: bool = False,
     ) -> tuple[str, str]:
         """Atomically persist full float32 arrays inside vectors/ and return (rel_path, sha256)."""
         self.vectors_dir.mkdir(parents=True, exist_ok=True)
+        is_v11 = self.exists() and self.load_manifest().schema_version != "1.0"
+        if is_v11 and allow_overwrite:
+            raise ValueError(
+                "Overwriting published vector archives (allow_overwrite=True) is forbidden on schema v1.1+ runs."
+            )
         if rel_path is not None:
             target = self._ensure_inside_vectors_dir(self.run_dir / rel_path, rel_path)
             target_rel = str(target.relative_to(self.run_dir))
         else:
-            target = self.resolve_vector_path(item_id)
-            target_rel = str(target.relative_to(self.run_dir))
+            if is_v11:
+                rel_alloc = self.allocate_immutable_vector_path(item_id, "direct")
+                target = self._ensure_inside_vectors_dir(self.run_dir / rel_alloc, rel_alloc)
+                target_rel = str(target.relative_to(self.run_dir))
+            else:
+                target = self.resolve_vector_path(item_id, require_vector_file=False)
+                target_rel = str(target.relative_to(self.run_dir))
         target.parent.mkdir(parents=True, exist_ok=True)
+        if not allow_overwrite and target.exists():
+            raise FileExistsError(f"Refusing to overwrite immutable vector archive: {target_rel}")
 
         max_gene_len = max((len(g) for g in genes), default=32)
         gene_dtype = f"<U{max(32, max_gene_len)}"
@@ -628,7 +1040,12 @@ class RunStore:
                 predicted_lfc=predicted_lfc.astype(np.float32),
             )
             digest = compute_file_sha256(tmp_name)
-            os.replace(tmp_name, target)
+            if allow_overwrite:
+                os.replace(tmp_name, target)
+            else:
+                # Atomic non-overwriting publish via hard link + unlink tmp
+                os.link(tmp_name, target)
+                os.unlink(tmp_name)
         except Exception:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
@@ -643,8 +1060,16 @@ class RunStore:
         baseline: np.ndarray,
         predicted_expr: np.ndarray,
         predicted_lfc: np.ndarray,
+        *,
+        allow_overwrite: bool | None = None,
     ) -> str:
-        """Atomically persist full continuous expression & LFC vectors for one item."""
+        """Atomically persist full continuous expression & LFC vectors.
+
+        Enforces immutable publishing (`allow_overwrite=False`) by default on v1.1+ runs;
+        legacy v1.0 runs allow in-place overwrite unless explicitly disabled.
+        """
+        is_v11 = self.exists() and self.load_manifest().schema_version != "1.0"
+        eff_overwrite = (not is_v11) if allow_overwrite is None else allow_overwrite
         rel_path, _ = self.save_vectors_with_digest(
             item_id,
             genes,
@@ -652,6 +1077,7 @@ class RunStore:
             baseline,
             predicted_expr,
             predicted_lfc,
+            allow_overwrite=eff_overwrite,
         )
         return rel_path
 
@@ -662,7 +1088,10 @@ class RunStore:
         record: ScreenResultRecord | None = None,
     ) -> dict[str, np.ndarray]:
         """Load ONLY the 5 validated required vector arrays (never untrusted auxiliary arrays)."""
-        path = self.resolve_vector_path(item_id, record=record)
+        resolved_rec = record
+        if resolved_rec is None and self.results_path.is_file():
+            resolved_rec = self.load_latest_results(require_valid_vectors=False).get(item_id)
+        path = self.resolve_vector_path(item_id, record=resolved_rec)
         if not path.is_file():
             raise FileNotFoundError(f"Vector archive not found: {path}")
         with np.load(path, allow_pickle=False) as data:
@@ -750,15 +1179,36 @@ class RunStore:
             error=err,
         )
 
-    def status(self, *, validate_vectors: bool = True) -> RunStatusSummary:
+    def status(
+        self,
+        *,
+        validate_vectors: bool = True,
+        expected_fingerprints: Mapping[str, str] | None = None,
+        expected_control_digests: Mapping[str, str] | None = None,
+        allow_mixed_provenance: bool = False,
+    ) -> RunStatusSummary:
         """Derive a complete stateless status snapshot using the unified vector validity gate."""
         manifest = self.load_manifest()
-        latest = self.load_latest_results(require_valid_vectors=False)
+        eff_fps = expected_fingerprints
+        eff_ctrls = expected_control_digests
+        if manifest.schema_version != "1.0":
+            if eff_fps is None:
+                eff_fps = self.resolve_expected_fingerprints(manifest)
+            if eff_ctrls is None:
+                eff_ctrls = self.resolve_expected_control_digests(manifest)
+        latest = self.load_latest_results(
+            require_valid_vectors=False,
+            expected_fingerprints=eff_fps,
+            expected_control_digests=eff_ctrls,
+            allow_mixed_provenance=allow_mixed_provenance,
+        )
         require_sha = manifest.schema_version != "1.0"
         completed = 0
         failed_ids: list[str] = []
         pending_ids: list[str] = []
         invalid_vector_ids: list[str] = []
+        seen_fps: set[str] = set()
+        reused_other_fp = False
 
         for spec in manifest.perturbations:
             rec = latest.get(spec.item_id)
@@ -772,10 +1222,19 @@ class RunStore:
                         invalid_vector_ids.append(spec.item_id)
                         continue
                 completed += 1
+                if rec.execution_fingerprint:
+                    seen_fps.add(rec.execution_fingerprint)
+                if manifest.schema_version != "1.0":
+                    if eff_fps is not None and spec.item_id in eff_fps:
+                        if rec.execution_fingerprint != eff_fps[spec.item_id]:
+                            reused_other_fp = True
+                    elif rec.config_fingerprint != compute_config_fingerprint(manifest, spec):
+                        reused_other_fp = True
             else:
                 failed_ids.append(spec.item_id)
 
         total = len(manifest.perturbations)
+        sorted_fps = sorted(seen_fps)
         return RunStatusSummary(
             run_dir=str(self.run_dir),
             run_id=manifest.run_id,
@@ -790,7 +1249,92 @@ class RunStore:
             pending_ids=pending_ids,
             failed_ids=failed_ids,
             invalid_vector_ids=invalid_vector_ids,
+            mixed_provenance=reused_other_fp,
+            execution_fingerprints=sorted_fps,
         )
+
+    def write_telemetry_sidecar(
+        self,
+        *,
+        expected_fingerprints: Mapping[str, str] | None = None,
+        expected_control_digests: Mapping[str, str] | None = None,
+        allow_mixed_provenance: bool = False,
+        records_snapshot: Mapping[str, ScreenResultRecord] | None = None,
+    ) -> Path:
+        """Atomically publish telemetry.json from current manifest + vector-validated results."""
+        manifest = self.load_manifest()
+        require_sha = manifest.schema_version != "1.0"
+        latest = (
+            dict(records_snapshot)
+            if records_snapshot is not None
+            else self.load_latest_results(
+                require_valid_vectors=False,
+                expected_fingerprints=expected_fingerprints,
+                expected_control_digests=expected_control_digests,
+                allow_mixed_provenance=allow_mixed_provenance,
+            )
+        )
+        items: list[dict[str, Any]] = []
+        n_invalid_vectors = 0
+        for spec in manifest.perturbations:
+            rec = latest.get(spec.item_id)
+            if rec is None:
+                continue
+            item_status = rec.status
+            vector_valid: bool | None = None
+            vector_error: str | None = None
+            if rec.status == "ok":
+                val = self.validate_record_vector(rec, require_sha256=require_sha)
+                vector_valid = val.is_valid
+                if not val.is_valid:
+                    item_status = "invalid_vector"
+                    vector_error = val.error or "Invalid vector archive"
+                    n_invalid_vectors += 1
+            items.append(
+                {
+                    "item_id": rec.item_id,
+                    "label": rec.label,
+                    "status": item_status,
+                    "vector_valid": vector_valid,
+                    "vector_error": vector_error,
+                    "condition_sha256": rec.condition_sha256,
+                    "execution_fingerprint": rec.execution_fingerprint,
+                    "tokenizer_sha256": rec.tokenizer_sha256,
+                    "server_model": rec.server_model,
+                    "finish_reason": rec.finish_reason,
+                    "at_token_cap": rec.at_token_cap,
+                    "effective_seed": rec.effective_seed,
+                    "effective_max_tokens": rec.effective_max_tokens,
+                    "effective_temperature": rec.effective_temperature,
+                    "effective_top_p": rec.effective_top_p,
+                    "effective_top_k": rec.effective_top_k,
+                    "parse_mode": rec.parse_mode,
+                    "collision_policy": rec.collision_policy,
+                    "prompt_tokens": rec.prompt_tokens,
+                    "completion_tokens": rec.completion_tokens,
+                    "latency_ms": rec.latency_ms,
+                    "client_semaphore_wait_ms": rec.client_semaphore_wait_ms,
+                    "http_attempts": rec.http_attempts,
+                    "http_attempt_latencies_ms": rec.http_attempt_latencies_ms,
+                    "server_latency_ms": rec.server_latency_ms,
+                    "server_lock_wait_ms": rec.server_lock_wait_ms,
+                    "server_service_ms": rec.server_service_ms,
+                    "server_prompt_tps": rec.server_prompt_tps,
+                    "server_generation_tps": rec.server_generation_tps,
+                    "server_peak_memory_gb": rec.server_peak_memory_gb,
+                    "decode_and_write_ms": rec.decode_and_write_ms,
+                }
+            )
+        payload = {
+            "schema_version": manifest.schema_version,
+            "run_id": manifest.run_id,
+            "dataset": manifest.dataset,
+            "generated_at": datetime.now(UTC).isoformat(),
+            "n_invalid_vectors": n_invalid_vectors,
+            "items": items,
+        }
+        self._atomic_write_text(self.telemetry_path, json.dumps(payload, indent=2) + "\n")
+        return self.telemetry_path
 
     def render_handoff_markdown(self) -> str:
         """Render a concise cross-agent handoff brief from current disk state."""

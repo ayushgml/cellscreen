@@ -42,8 +42,10 @@ from cellscreen.schemas import (
     PerturbationSpec,
     RunManifest,
     ScreenResultRecord,
+    compute_condition_digest,
+    compute_config_fingerprint,
 )
-from cellscreen.store import RunStore, validate_vector_archive
+from cellscreen.store import RunStore, compute_gene_order_sha256, validate_vector_archive
 
 runner = CliRunner()
 
@@ -225,18 +227,23 @@ def test_vector_validation_edge_cases_path_containment_and_unified_validity_gate
         smiles="CCO",
         concentration="1 uM",
     )
+    long_gene = "ENSG_LONG_FEATURE_IDENTIFIER_EXCEEDING_32_CHARS"
+    genes = [long_gene, "MYC", "TP53"]
     manifest = RunManifest(
         schema_version="1.1",
         run_id="integrity-test",
         dataset="tahoe",
+        asset_repo_id="mock/synthetic-test",
+        expected_genes_sha256=compute_gene_order_sha256(genes),
         perturbations=[spec],
     )
+    spec = manifest.perturbations[0]
     store = RunStore(run_dir)
     store.init(manifest)
 
     # Path containment rejects traversal in BOTH record.vector_file and legacy item_id
     with pytest.raises(ValueError, match="Unsafe"):
-        store.resolve_vector_path("../../escape")
+        store.resolve_vector_path("../../escape", require_vector_file=False)
     bad_rec = ScreenResultRecord(
         item_id="safe-id",
         label="Escape",
@@ -299,8 +306,6 @@ def test_vector_validation_edge_cases_path_containment_and_unified_validity_gate
     assert validate_vector_archive(bytes_npz, expected_genes=["MYC", "TP53"]).is_valid
 
     # Dynamic gene dtype (>32 chars), audit, and unified validity gate
-    long_gene = "ENSG_LONG_FEATURE_IDENTIFIER_EXCEEDING_32_CHARS"
-    genes = [long_gene, "MYC", "TP53"]
     ctrl = np.array([1.0, 2.0, 3.0], dtype=np.float32)
     base = np.array([1.2, 1.8, 3.1], dtype=np.float32)
     pred = np.array([1.5, 1.4, 3.1], dtype=np.float32)
@@ -309,8 +314,16 @@ def test_vector_validation_edge_cases_path_containment_and_unified_validity_gate
     rel, sha = store.save_vectors_with_digest(spec.item_id, genes, ctrl, base, pred, lfc)
     val = validate_vector_archive(run_dir / rel, expected_genes=genes, expected_sha256=sha)
     assert val.is_valid
-    assert str(store.load_vectors(spec.item_id)["genes"][0]) == long_gene
+    loaded_direct = store.load_vectors(
+        spec.item_id,
+        record=ScreenResultRecord(
+            item_id=spec.item_id, label=spec.label, modality=spec.modality,
+            dataset="tahoe", cell_idx=0, status="ok", vector_file=rel,
+        ),
+    )
+    assert str(loaded_direct["genes"][0]) == long_gene
 
+    cfg_fp = compute_config_fingerprint(manifest, spec)
     rec = ScreenResultRecord(
         item_id=spec.item_id,
         label=spec.label,
@@ -318,6 +331,9 @@ def test_vector_validation_edge_cases_path_containment_and_unified_validity_gate
         dataset="tahoe",
         cell_idx=0,
         status="ok",
+        condition_sha256=compute_condition_digest(manifest, spec),
+        execution_fingerprint=cfg_fp,
+        config_fingerprint=cfg_fp,
         vector_file=rel,
         vector_sha256=sha,
         provenance_status="recorded",
@@ -327,12 +343,12 @@ def test_vector_validation_edge_cases_path_containment_and_unified_validity_gate
         fh.write(rec.model_dump_json() + "\n")
         fh.write('{"item_id": "truncated-tail')
 
-    store.save_vectors("orphan-id", genes, ctrl, base, pred, lfc)
+    orphan_rel = store.save_vectors("orphan-id", genes, ctrl, base, pred, lfc)
     audit = store.audit_storage()
     assert audit.malformed_middle_lines == [1]
     assert audit.truncated_tail_line == 3
     assert audit.invalid_vector_records == {}
-    assert "vectors/orphan-id.npz" in audit.orphan_vector_files
+    assert orphan_rel in audit.orphan_vector_files
     assert store.status().completed == 1
     assert store.pending_perturbations() == []
 
@@ -372,7 +388,14 @@ def test_replay_v1_record_verifies_all_five_arrays_and_truthful_provenance(tmp_p
 
     run_dir = tmp_path / "v10-run"
     spec = PerturbationSpec(label="Legacy Drug", modality="small_molecule", drug_name="D", smiles="C", concentration="1 uM")
-    manifest = RunManifest(schema_version="1.0", run_id="v10-replay", dataset="tahoe", perturbations=[spec])
+    manifest = RunManifest(
+        schema_version="1.0",
+        run_id="v10-replay",
+        dataset="tahoe",
+        asset_repo_id="mock/synthetic-test",
+        expected_genes_sha256=compute_gene_order_sha256(genes),
+        perturbations=[spec],
+    )
     store = RunStore(run_dir)
     store.init(manifest)
     rel = store.save_vectors(spec.item_id, genes, ctrl, base, recon.predicted_expr, recon.predicted_lfc)
@@ -447,12 +470,19 @@ def test_codex_followup_integrity_edge_cases(tmp_path: Path) -> None:
     run_dir = tmp_path / "edge-run"
     spec1 = PerturbationSpec(label="sample\u2028one\u2029two", modality="small_molecule", drug_name="A", smiles="C", concentration="1 uM")
     spec2 = PerturbationSpec(label="Drug Two", modality="small_molecule", drug_name="B", smiles="CC", concentration="1 uM")
-    manifest = RunManifest(schema_version="1.1", run_id="edge-test", dataset="tahoe", perturbations=[spec1, spec2])
+    genes = ["NCL", "MYC"]
+    manifest = RunManifest(
+        schema_version="1.1",
+        run_id="edge-test",
+        dataset="tahoe",
+        asset_repo_id="mock/synthetic-test",
+        expected_genes_sha256=compute_gene_order_sha256(genes),
+        perturbations=[spec1, spec2],
+    )
     store = RunStore(run_dir)
     store.init(manifest)
 
     # 1. NPZ with auxiliary pickled object array + huge finite float32 (1e20)
-    genes = ["NCL", "MYC"]
     npz_path = store.vectors_dir / f"{spec1.item_id}.npz"
     np.savez(
         npz_path,
@@ -466,10 +496,13 @@ def test_codex_followup_integrity_edge_cases(tmp_path: Path) -> None:
     from cellscreen.store import compute_file_sha256
 
     sha1 = compute_file_sha256(npz_path)
+    cfg_fp1 = compute_config_fingerprint(manifest, spec1)
     rec1 = ScreenResultRecord(
         item_id=spec1.item_id, label=spec1.label, modality=spec1.modality,
         dataset="tahoe", cell_idx=0, status="ok", raw_text="+NCL",
         up_genes=["NCL"], down_genes=[], n_up=1, n_down=0,
+        condition_sha256=compute_condition_digest(manifest, spec1),
+        execution_fingerprint=cfg_fp1, config_fingerprint=cfg_fp1,
         vector_file=f"vectors/{spec1.item_id}.npz", vector_sha256=sha1,
         provenance_status="recorded", expression_scale="custom_scale",
     )
@@ -591,7 +624,10 @@ def test_codex_followup_integrity_edge_cases(tmp_path: Path) -> None:
 
     # Contradictory manifest expected_genes_sha256 fails EVEN when expected_genes is passed
     bad_digest_manifest = manifest.model_copy(update={"expected_genes_sha256": "0" * 64})
-    store.init(bad_digest_manifest, overwrite=True)
+    store._atomic_write_text(
+        store.manifest_path,
+        bad_digest_manifest.model_dump_json(indent=2) + "\n",
+    )
     assert not store.validate_record_vector(rec1, expected_genes=genes).is_valid
 
 
@@ -676,9 +712,12 @@ def test_report_realistic_100_item_ceiling_states_zero_increment_and_xss_safety(
         schema_version="1.1",
         run_id="hundred-item-ceiling",
         dataset="tahoe",
+        asset_repo_id="mock/synthetic-test",
         collision_policy="drop_ambiguous",
+        expected_genes_sha256=compute_gene_order_sha256(genes),
         perturbations=specs,
     )
+    specs = list(manifest.perturbations)
     store = RunStore(run_dir)
     store.init(manifest)
 
@@ -741,6 +780,7 @@ def test_report_realistic_100_item_ceiling_states_zero_increment_and_xss_safety(
             ]
         lfc = (pred - ctrl).astype(np.float32)
         rel, sha = store.save_vectors_with_digest(spec.item_id, genes, ctrl, base, pred, lfc)
+        cfg_fp = compute_config_fingerprint(manifest, spec)
         store.append_result(
             ScreenResultRecord(
                 item_id=spec.item_id,
@@ -760,6 +800,9 @@ def test_report_realistic_100_item_ceiling_states_zero_increment_and_xss_safety(
                 max_abs_model_increment=float(np.max(np.abs(pred - base))),
                 l2_lfc=float(np.linalg.norm(lfc)),
                 l2_model_increment=float(np.linalg.norm(pred - base)),
+                condition_sha256=compute_condition_digest(manifest, spec),
+                execution_fingerprint=cfg_fp,
+                config_fingerprint=cfg_fp,
                 vector_file=rel,
                 vector_sha256=sha,
                 provenance_status="recorded",
@@ -870,7 +913,14 @@ def test_synthetic_ci_96_legacy_heatmap_coordinates_within_1e_6(tmp_path: Path) 
         PerturbationSpec(label=f"Drug {i}", modality="small_molecule", drug_name=f"D{i}", smiles="C", concentration="1 uM")
         for i in range(4)
     ]
-    manifest = RunManifest(schema_version="1.0", run_id="ci-96-legacy", dataset="tahoe", perturbations=specs)
+    manifest = RunManifest(
+        schema_version="1.0",
+        run_id="ci-96-legacy",
+        dataset="tahoe",
+        asset_repo_id="mock/synthetic-test",
+        expected_genes_sha256=compute_gene_order_sha256(genes),
+        perturbations=specs,
+    )
     store = RunStore(run_dir)
     store.init(manifest)
 

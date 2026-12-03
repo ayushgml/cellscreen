@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,35 @@ class ControlCellData:
     cell_line_id: str | None = None
     expression_scale: str | None = None
 
+    def compute_digest(self) -> str:
+        """Deterministic SHA-256 digest over ordered genes, ctrl_expr, and mean_delta."""
+        h = hashlib.sha256()
+        h.update(self.dataset.strip().lower().encode("utf-8"))
+        h.update(b"\x00")
+        h.update("\n".join(g.strip().upper() for g in self.genes).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(np.ascontiguousarray(self.ctrl_expr, dtype="<f4").tobytes())
+        h.update(b"\x00")
+        h.update(np.ascontiguousarray(self.mean_delta, dtype="<f4").tobytes())
+        return h.hexdigest()
+
+
+_PARSED_JSON_CACHE: dict[tuple[str, int, int], Any] = {}
+
+
+def _load_json_cached(path: Path) -> Any:
+    st = path.stat()
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    if key in _PARSED_JSON_CACHE:
+        return _PARSED_JSON_CACHE[key]
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    # Keep cache bounded
+    if len(_PARSED_JSON_CACHE) > 32:
+        _PARSED_JSON_CACHE.clear()
+    _PARSED_JSON_CACHE[key] = data
+    return data
+
 
 class CellGemmaAssetManager:
     """Downloads and caches CellGemma auxiliary assets (decoders, controls_sample, kg_sentences)."""
@@ -38,8 +68,10 @@ class CellGemmaAssetManager:
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
         revision: str | None = None,
+        asset_repo_id: str | None = None,
     ) -> None:
         self.model_id = model_id
+        self.asset_repo_id = asset_repo_id
         self.cache_dir = str(cache_dir) if cache_dir is not None else None
         self.local_files_only = local_files_only
         self.revision = revision
@@ -47,14 +79,22 @@ class CellGemmaAssetManager:
         self._kg_cache: dict[str, str] | None = None
         self._mean_delta_cache: dict[str, dict[str, float]] = {}
 
+    def _effective_hf_repo_id(self) -> str:
+        if self.asset_repo_id:
+            return self.asset_repo_id
+        p = Path(self.model_id).expanduser()
+        if p.exists() or self.model_id.startswith(("/", "./", "../", "~")):
+            return DEFAULT_HF_MODEL_ID
+        return self.model_id
+
     def download_file(self, filename: str) -> Path:
-        """Resolve a file from a local model directory or download via Hugging Face Hub."""
-        local_candidate = Path(self.model_id) / filename
+        """Resolve a file from a local model directory first, then fall back to the auxiliary HF repo."""
+        local_candidate = Path(self.model_id).expanduser() / filename
         if local_candidate.exists():
             return local_candidate
 
         path = hf_hub_download(
-            repo_id=self.model_id,
+            repo_id=self._effective_hf_repo_id(),
             filename=filename,
             cache_dir=self.cache_dir,
             local_files_only=self.local_files_only,
@@ -64,8 +104,7 @@ class CellGemmaAssetManager:
 
     def load_json(self, filename: str) -> Any:
         path = self.download_file(filename)
-        with path.open("r", encoding="utf-8") as fh:
-            return json.load(fh)
+        return _load_json_cached(path)
 
     def load_decoder_artifacts(self, dataset: str) -> tuple[dict[str, Any], Path, dict[str, float]]:
         """Return (decoder_config, weights_safetensors_path, mean_delta_global)."""
@@ -78,6 +117,80 @@ class CellGemmaAssetManager:
         weights_path = self.download_file(f"decoders/{ds}/model.safetensors")
         mean_deltas = self.load_mean_deltas(ds)
         return cfg, weights_path, mean_deltas
+
+    def load_decoder_digests(
+        self,
+        dataset: str,
+        *,
+        tokenizer_model_id: str | None = None,
+    ) -> dict[str, str | None]:
+        """Compute deterministic SHA-256 digests for decoder, mean_delta, tokenizer, and HF revision."""
+        ds = dataset.strip().lower()
+        cfg_path = self.download_file(f"decoders/{ds}/config.json")
+        weights_path = self.download_file(f"decoders/{ds}/model.safetensors")
+        md_path = self.download_file(f"decoders/{ds}/mean_delta_global.json")
+
+        def _sha_single_file(p: Path) -> str:
+            h = hashlib.sha256()
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        def _sha_pair(p1: Path, p2: Path) -> str:
+            h = hashlib.sha256()
+            h.update(_sha_single_file(p1).encode("ascii"))
+            h.update(b":")
+            h.update(_sha_single_file(p2).encode("ascii"))
+            return h.hexdigest()
+
+        # Always prefer the actual resolved HF snapshot commit hash over a mutable branch ref (e.g. 'main')
+        resolved_rev: str | None = None
+        for candidate in (weights_path, cfg_path, md_path):
+            parts = candidate.parts
+            if "snapshots" in parts:
+                s_idx = parts.index("snapshots")
+                if s_idx + 1 < len(parts):
+                    resolved_rev = parts[s_idx + 1]
+                    break
+        if resolved_rev is None:
+            resolved_rev = self.revision
+
+        tok_sha: str | None = None
+        tok_candidates: list[str] = []
+        if tokenizer_model_id and tokenizer_model_id != self.model_id:
+            tok_candidates.append(tokenizer_model_id)
+        tok_candidates.append(self.model_id)
+        for tok_src in tok_candidates:
+            try:
+                local_tok = Path(tok_src).expanduser() / "tokenizer.json"
+                if local_tok.is_file():
+                    tok_sha = _sha_single_file(local_tok)
+                    break
+                if tok_src == self.model_id:
+                    tok_path = self.download_file("tokenizer.json")
+                else:
+                    tok_path = Path(
+                        hf_hub_download(
+                            repo_id=tok_src,
+                            filename="tokenizer.json",
+                            cache_dir=self.cache_dir,
+                            local_files_only=self.local_files_only,
+                            revision=self.revision,
+                        )
+                    )
+                if tok_path.is_file():
+                    tok_sha = _sha_single_file(tok_path)
+                    break
+            except Exception:  # noqa: BLE001, S112
+                continue
+
+        return {
+            "decoder_sha256": _sha_pair(cfg_path, weights_path),
+            "mean_delta_sha256": _sha_single_file(md_path),
+            "tokenizer_sha256": tok_sha,
+            "asset_revision": resolved_rev,
+        }
 
     def load_mean_deltas(self, dataset: str) -> dict[str, float]:
         ds = dataset.strip().lower()
