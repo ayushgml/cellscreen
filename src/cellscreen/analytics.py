@@ -290,6 +290,30 @@ def score_linear_program(
     return total / len(available), len(available), missing
 
 
+def score_linear_signature(
+    genes: list[str],
+    p_minus_b: np.ndarray,
+    b_minus_c: np.ndarray,
+    signature: LinearSignature,
+    *,
+    measured_mask: np.ndarray | None = None,
+    symbol_aliases: Mapping[str, str] | None = SIGNATURE_SYMBOL_ALIASES,
+) -> dict[str, Any]:
+    """Convenience wrapper returning `decompose_linear_program(...).to_dict()` from `(p-b, b-c)`."""
+    zeros = np.zeros(len(genes), dtype=np.float64)
+    b = np.asarray(b_minus_c, dtype=np.float64)
+    p = b + np.asarray(p_minus_b, dtype=np.float64)
+    return decompose_linear_program(
+        zeros,
+        b,
+        p,
+        genes,
+        signature,
+        measured_mask=measured_mask,
+        symbol_aliases=symbol_aliases,
+    ).to_dict()
+
+
 def decompose_linear_program(
     ctrl_expr: np.ndarray,
     baseline: np.ndarray,
@@ -428,7 +452,11 @@ def compute_szalai_sensitivity(
     p_minus_b = np.asarray(predicted_expr, dtype=np.float64) - np.asarray(
         baseline, dtype=np.float64
     )
-    l2_increment = float(np.linalg.norm(p_minus_b))
+    if measured_mask is not None:
+        m = np.asarray(measured_mask, dtype=np.bool_)
+        l2_increment = float(np.linalg.norm(p_minus_b[m])) if np.any(m) else 0.0
+    else:
+        l2_increment = float(np.linalg.norm(p_minus_b))
 
     return {
         "target": target_decomp.to_dict(),
@@ -483,6 +511,7 @@ def analyze_run(
     audit = store.audit_storage(records_snapshot=selected)
     ds_info = DATASET_REGISTRY.get(manifest.dataset, {})
     require_sha = manifest.schema_version != "1.0"
+    pack_cells = store.load_controls_pack_cells(manifest) if manifest.controls_pack_file else None
 
     item_analyses: dict[str, dict[str, Any]] = {}
     for spec in manifest.perturbations:
@@ -499,12 +528,36 @@ def analyze_run(
         base = vecs["baseline"].astype(np.float64)
         pred = vecs["predicted_expr"].astype(np.float64)
 
+        item_mask_arr: np.ndarray | None = None
+        if manifest.controls_pack_file:
+            if pack_cells is None or rec.cell_idx not in pack_cells:
+                raise KeyError(
+                    f"cell_idx={rec.cell_idx} for item '{rec.item_id}' missing from controls pack "
+                    f"'{manifest.controls_pack_file}'."
+                )
+            ctrl_cell = pack_cells[rec.cell_idx]
+            if ctrl_cell.measured_mask is not None:
+                measured_set = {
+                    g.upper()
+                    for g, keep in zip(ctrl_cell.genes, ctrl_cell.measured_mask, strict=True)
+                    if bool(keep)
+                }
+                item_mask_arr = np.asarray([g.upper() in measured_set for g in genes], dtype=np.bool_)
+
         p_minus_c = pred - ctrl
         p_minus_b = pred - base
         b_minus_c = base - ctrl
+        if item_mask_arr is not None:
+            p_minus_c_m = p_minus_c[item_mask_arr]
+            p_minus_b_m = p_minus_b[item_mask_arr]
+            b_minus_c_m = b_minus_c[item_mask_arr]
+        else:
+            p_minus_c_m = p_minus_c
+            p_minus_b_m = p_minus_b
+            b_minus_c_m = b_minus_c
 
-        exact_zero_frac = float(np.mean(p_minus_b == 0.0)) if p_minus_b.size else 1.0
-        cos_total_vs_baseline = cosine_similarity_safe(p_minus_c, b_minus_c)
+        exact_zero_frac = float(np.mean(p_minus_b_m == 0.0)) if p_minus_b_m.size else 1.0
+        cos_total_vs_baseline = cosine_similarity_safe(p_minus_c_m, b_minus_c_m)
 
         replay = verified_replays.get(rec.item_id) if verified_replays else None
         replay_matches = (
@@ -534,6 +587,7 @@ def analyze_run(
             target_signature=target_signature,
             death_signature=death_signature,
             proliferation_signature=proliferation_signature,
+            measured_mask=item_mask_arr,
             n_degs=rec.n_up + rec.n_down,
         )
 
@@ -544,16 +598,17 @@ def analyze_run(
             "digest_source": digest_source,
             "vector_sha256": val.sha256,
             "n_genes": len(genes),
+            "n_measured_genes": int(np.sum(item_mask_arr)) if item_mask_arr is not None else len(genes),
             "cell_line": rec.cell_line,
             "cell_line_id": rec.cell_line_id,
             "expression_scale": rec.expression_scale or ds_info.get("expression_scale"),
             "contrasts": {
-                "max_abs_p_minus_c": float(np.max(np.abs(p_minus_c))),
-                "max_abs_p_minus_b": float(np.max(np.abs(p_minus_b))),
-                "max_abs_b_minus_c": float(np.max(np.abs(b_minus_c))),
-                "l2_p_minus_c": float(np.linalg.norm(p_minus_c)),
-                "l2_p_minus_b": float(np.linalg.norm(p_minus_b)),
-                "l2_b_minus_c": float(np.linalg.norm(b_minus_c)),
+                "max_abs_p_minus_c": float(np.max(np.abs(p_minus_c_m))) if p_minus_c_m.size else 0.0,
+                "max_abs_p_minus_b": float(np.max(np.abs(p_minus_b_m))) if p_minus_b_m.size else 0.0,
+                "max_abs_b_minus_c": float(np.max(np.abs(b_minus_c_m))) if b_minus_c_m.size else 0.0,
+                "l2_p_minus_c": float(np.linalg.norm(p_minus_c_m)) if p_minus_c_m.size else 0.0,
+                "l2_p_minus_b": float(np.linalg.norm(p_minus_b_m)) if p_minus_b_m.size else 0.0,
+                "l2_b_minus_c": float(np.linalg.norm(b_minus_c_m)) if b_minus_c_m.size else 0.0,
                 "p_minus_b_exact_zero_fraction": exact_zero_frac,
                 "cos_p_minus_c_vs_b_minus_c": cos_total_vs_baseline,
                 "max_decomp_err": val.max_decomp_err,
@@ -585,3 +640,423 @@ def analyze_run(
             json.dumps(result, indent=2) + "\n",
         )
     return result
+
+
+# ---------------------------------------------------------------------------
+# WS-3 Gate 3: Offline Dose-Response Series Grouping & Matched-Context Contrast
+# ---------------------------------------------------------------------------
+
+_DOSE_UNIT_TO_UM: dict[str, float] = {
+    "pm": 1e-6,
+    "nm": 1e-3,
+    "um": 1.0,
+    "µm": 1.0,
+    "μm": 1.0,
+    "mm": 1e3,
+    "m": 1e6,
+}
+
+
+def normalize_dose_to_um(value: float, unit: str) -> float:
+    """Convert molar concentration units (pM/nM/uM/µM/mM/M) to canonical micromolar (uM)."""
+    u_key = unit.strip().lower()
+    if u_key not in _DOSE_UNIT_TO_UM:
+        raise ValueError(
+            f"Unsupported dose unit '{unit}'. Supported molar units: pM, nM, uM/µM, mM, M."
+        )
+    val = float(value)
+    if not np.isfinite(val) or val < 0.0:
+        raise ValueError(f"Dose value must be finite and non-negative (got {value}).")
+    return val * _DOSE_UNIT_TO_UM[u_key]
+
+
+def parse_concentration_string(text: str | None) -> tuple[float, str] | None:
+    """Parse a concentration string like '100 nM', '0.1 uM', '.5 uM', '5 µM', or '1 mM'."""
+    import re
+
+    if not text:
+        return None
+    m = re.match(
+        r"^\s*((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(pM|nM|uM|µM|μM|mM|M)\s*$",
+        text,
+        re.IGNORECASE,
+    )
+    if m is None:
+        return None
+    return float(m.group(1)), m.group(2)
+
+
+def group_dose_response_series(
+    store: RunStore,
+    *,
+    target_signature: LinearSignature = DEFAULT_TARGET_SIGNATURE,
+    death_signature: LinearSignature = DEFAULT_DEATH_SIGNATURE,
+    proliferation_signature: LinearSignature = DEFAULT_PROLIFERATION_SIGNATURE,
+    allow_mixed_provenance: bool = False,
+) -> dict[str, Any]:
+    """Group completed perturbations offline into dose-response curves.
+
+    Normalizes equivalent concentration units (e.g. `100 nM` == `0.1 uM`) and strictly
+    partitions series by `(dataset, cell_idx, cell_line_id, compound_id, exposure_hours)` so
+    mismatched exposure durations are NEVER silently merged into one dose curve.
+    """
+    manifest = store.load_manifest()
+    require_sha = manifest.schema_version != "1.0"
+    latest = store.load_latest_results(
+        require_valid_vectors=False,
+        allow_mixed_provenance=allow_mixed_provenance,
+    )
+
+    series_buckets: dict[tuple[str, int, str | None, str, float | None], list[dict[str, Any]]] = {}
+    exposures_by_compound_ctx: dict[tuple[str, int, str | None, str], set[float | None]] = {}
+    unparsed_items: list[str] = []
+
+    for spec in manifest.perturbations:
+        rec = latest.get(spec.item_id)
+        if rec is None or rec.status != "ok":
+            continue
+        val = store.validate_record_vector(rec, require_sha256=require_sha)
+        if not val.is_valid:
+            continue
+
+        meta = spec.metadata
+        compound_id = str(meta.get("compound_id") or spec.drug_name or "").strip()
+        if not compound_id:
+            continue
+
+        dose_um = _resolve_spec_dose_um(spec)
+        if dose_um is None:
+            unparsed_items.append(spec.item_id)
+            continue
+
+        exposure_h = _validate_exposure_hours(meta.get("exposure_hours"))
+
+        vecs = store.load_vectors(rec.item_id, record=rec)
+        genes = decode_gene_array(vecs["genes"])
+        ctrl = vecs["ctrl_expr"].astype(np.float64)
+        base = vecs["baseline"].astype(np.float64)
+        pred = vecs["predicted_expr"].astype(np.float64)
+        measured_set = _load_item_measured_mask(store, rec.cell_idx, genes)
+        mask_arr = np.asarray([g.upper() in measured_set for g in genes], dtype=np.bool_)
+        pb = pred - base
+        bc = base - ctrl
+        pb_masked = pb[mask_arr]
+        t_res = score_linear_signature(genes, pb, bc, target_signature, measured_mask=mask_arr)
+        d_res = score_linear_signature(genes, pb, bc, death_signature, measured_mask=mask_arr)
+        pr_res = score_linear_signature(genes, pb, bc, proliferation_signature, measured_mask=mask_arr)
+
+        ctx_key = (manifest.dataset, rec.cell_idx, rec.cell_line_id, compound_id.upper())
+        exposures_by_compound_ctx.setdefault(ctx_key, set()).add(exposure_h)
+        bucket_key = (*ctx_key, exposure_h)
+        series_buckets.setdefault(bucket_key, []).append(
+            {
+                "item_id": rec.item_id,
+                "label": rec.label,
+                "compound_id": compound_id,
+                "dose_uM": dose_um,
+                "exposure_hours": exposure_h,
+                "n_measured_genes": int(np.sum(mask_arr)),
+                "l2_p_minus_b": float(np.linalg.norm(pb_masked)) if pb_masked.size else None,
+                "max_abs_p_minus_b": float(np.max(np.abs(pb_masked))) if pb_masked.size else None,
+                "target_score_p_minus_b": t_res["score_model_increment"],
+                "death_score_p_minus_b": d_res["score_model_increment"],
+                "prolif_score_p_minus_b": pr_res["score_model_increment"],
+            }
+        )
+
+    exposure_mismatches = [
+        {
+            "dataset": k[0],
+            "cell_idx": k[1],
+            "cell_line_id": k[2],
+            "compound_id": k[3],
+            "distinct_exposures": sorted(v for v in exps if v is not None)
+            + ([None] if None in exps else []),
+        }
+        for k, exps in sorted(exposures_by_compound_ctx.items())
+        if len(exps) > 1
+    ]
+
+    series_out: list[dict[str, Any]] = []
+    for key, pts in sorted(
+        series_buckets.items(),
+        key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "", kv[0][3], -1.0 if kv[0][4] is None else kv[0][4]),
+    ):
+        pts.sort(key=lambda p: (p["dose_uM"], p["item_id"]))
+        distinct_doses = sorted({p["dose_uM"] for p in pts})
+        series_out.append(
+            {
+                "dataset": key[0],
+                "cell_idx": key[1],
+                "cell_line_id": key[2],
+                "compound_id": pts[0]["compound_id"],
+                "exposure_hours": key[4],
+                "n_points": len(pts),
+                "n_distinct_doses": len(distinct_doses),
+                "note": "Exposure metadata groups predictions offline; Stage-1 prompt text uses drug/SMILES/concentration.",
+                "points": pts,
+            }
+        )
+
+    return {
+        "run_id": manifest.run_id,
+        "dataset": manifest.dataset,
+        "n_series": len(series_out),
+        "exposure_mismatch_groups": exposure_mismatches,
+        "unparsed_dose_items": unparsed_items,
+        "series": series_out,
+    }
+
+
+def _load_item_measured_mask(store: RunStore, cell_idx: int, genes: list[str]) -> set[str]:
+    """Resolve measured-feature set for an item from custom controls_pack.json if present (fail-closed)."""
+    manifest = store.load_manifest()
+    if manifest.controls_pack_file:
+        cells = store.load_controls_pack_cells(manifest)
+        if cells is None or cell_idx not in cells:
+            raise KeyError(
+                f"cell_idx={cell_idx} missing from controls pack '{manifest.controls_pack_file}'."
+            )
+        cell = cells[cell_idx]
+        if cell.measured_mask is not None:
+            return {
+                g.upper()
+                for g, keep in zip(cell.genes, cell.measured_mask, strict=True)
+                if bool(keep)
+            }
+    return {g.upper() for g in genes}
+
+
+def _validate_exposure_hours(raw_exp: Any) -> float | None:
+    if raw_exp is None:
+        return None
+    if isinstance(raw_exp, bool):
+        raise TypeError("exposure_hours must be a finite non-negative number, not bool.")
+    try:
+        val = float(raw_exp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"exposure_hours must be numeric, got {raw_exp!r}.") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"exposure_hours must be finite and >= 0, got {val!r}.")
+    return val
+
+
+def _resolve_spec_dose_um(spec: Any) -> float | None:
+    """Resolve normalized dose in uM, rejecting conflicting typed metadata vs prompted concentration."""
+    if spec is None:
+        return None
+    meta = spec.metadata or {}
+    typed_um: float | None = None
+    raw_val = meta.get("dose_value")
+    raw_unit = meta.get("dose_unit")
+    if raw_val is not None or raw_unit is not None:
+        if raw_val is None or raw_unit is None:
+            raise ValueError(f"Item '{spec.item_id}' must supply both dose_value and dose_unit.")
+        if isinstance(raw_val, bool):
+            raise ValueError(f"Item '{spec.item_id}' dose_value must be numeric, not bool.")
+        typed_um = normalize_dose_to_um(float(raw_val), str(raw_unit))
+        if typed_um is None:
+            raise ValueError(
+                f"Item '{spec.item_id}' has unsupported or invalid typed dose: {raw_val!r} {raw_unit!r}."
+            )
+
+    prompted_um: float | None = None
+    raw_conc = getattr(spec, "concentration", None)
+    if raw_conc is not None:
+        conc_str = str(raw_conc)
+        parsed = parse_concentration_string(conc_str)
+        if parsed is not None:
+            prompted_um = normalize_dose_to_um(parsed[0], parsed[1])
+        elif typed_um is not None:
+            raise ValueError(
+                f"Cannot reconcile typed dose ({typed_um} uM) with blank or unparseable prompted concentration "
+                f"{raw_conc!r} on item '{spec.item_id}'."
+            )
+
+    if typed_um is not None and prompted_um is not None:
+        tol = max(1e-9, 1e-6 * max(abs(typed_um), abs(prompted_um)))
+        if abs(typed_um - prompted_um) > tol:
+            raise ValueError(
+                f"Dose metadata conflict on item '{spec.item_id}': metadata dose={typed_um} uM "
+                f"disagrees with prompted concentration '{spec.concentration}' ({prompted_um} uM)."
+            )
+    return typed_um if typed_um is not None else prompted_um
+
+
+def _extract_treatment_signature(spec: Any) -> tuple[str | None, float | None, float | None]:
+    """Extract canonical (compound_id, normalized_dose_uM, exposure_hours) from a PerturbationSpec."""
+    if spec is None:
+        return None, None, None
+    meta = spec.metadata or {}
+    comp = str(meta.get("compound_id") or spec.drug_name or spec.gene or spec.treatment or "").strip().upper() or None
+    dose_um = _resolve_spec_dose_um(spec)
+    exp_h = _validate_exposure_hours(meta.get("exposure_hours"))
+    return comp, dose_um, exp_h
+
+
+_UNESTABLISHED_SCALES = frozenset({"bulk_l1000_reference_required", "ln_cp_scrna", "unknown", ""})
+
+
+def compute_matched_context_contrast(
+    store_target: RunStore,
+    item_id_target: str,
+    store_ref: RunStore,
+    item_id_ref: str,
+    *,
+    target_signature: LinearSignature = DEFAULT_TARGET_SIGNATURE,
+    death_signature: LinearSignature = DEFAULT_DEATH_SIGNATURE,
+    proliferation_signature: LinearSignature = DEFAULT_PROLIFERATION_SIGNATURE,
+    allow_mixed_provenance: bool = False,
+    allow_scale_mismatch: bool = False,
+    allow_condition_mismatch: bool = False,
+    top_n: int = 15,
+) -> dict[str, Any]:
+    """Compute matched-mask context selectivity contrast `(p_target - b_target) - (p_ref - b_ref)`.
+
+    Verifies compatible established expression scales (rejecting placeholder scales such as
+    `bulk_l1000_reference_required`), matching treatment conditions `(compound_id, dose_uM,
+    exposure_hours)`, and strictly intersects measured-feature masks (never filling missing genes
+    with 0.0).
+    """
+    m_t = store_target.load_manifest()
+    m_r = store_ref.load_manifest()
+    lat_t = store_target.load_latest_results(
+        require_valid_vectors=False, allow_mixed_provenance=allow_mixed_provenance
+    )
+    lat_r = store_ref.load_latest_results(
+        require_valid_vectors=False, allow_mixed_provenance=allow_mixed_provenance
+    )
+    rec_t = lat_t.get(item_id_target)
+    rec_r = lat_r.get(item_id_ref)
+    if rec_t is None or rec_t.status != "ok":
+        raise KeyError(f"Target item '{item_id_target}' not found or not ok in {store_target.run_dir}")
+    if rec_r is None or rec_r.status != "ok":
+        raise KeyError(f"Reference item '{item_id_ref}' not found or not ok in {store_ref.run_dir}")
+
+    val_t = store_target.validate_record_vector(rec_t, require_sha256=m_t.schema_version != "1.0")
+    val_r = store_ref.validate_record_vector(rec_r, require_sha256=m_r.schema_version != "1.0")
+    if not val_t.is_valid:
+        raise ValueError(f"Target item '{item_id_target}' failed vector validation: {val_t.error}")
+    if not val_r.is_valid:
+        raise ValueError(f"Reference item '{item_id_ref}' failed vector validation: {val_r.error}")
+
+    spec_t = next((s for s in m_t.perturbations if s.item_id == item_id_target), None)
+    spec_r = next((s for s in m_r.perturbations if s.item_id == item_id_ref), None)
+    comp_t, dose_t, exp_t = _extract_treatment_signature(spec_t)
+    comp_r, dose_r, exp_r = _extract_treatment_signature(spec_r)
+    condition_mismatches: list[str] = []
+    if comp_t is None or comp_r is None:
+        condition_mismatches.append(f"unestablished compound_id ({comp_t} vs {comp_r})")
+    elif comp_t != comp_r:
+        condition_mismatches.append(f"compound_id ({comp_t} != {comp_r})")
+    if dose_t is None or dose_r is None:
+        condition_mismatches.append(f"unestablished dose_uM ({dose_t} vs {dose_r})")
+    elif abs(dose_t - dose_r) > max(1e-9, 1e-6 * max(abs(dose_t), abs(dose_r))):
+        condition_mismatches.append(f"dose_uM ({dose_t} != {dose_r})")
+    if exp_t is None or exp_r is None:
+        condition_mismatches.append(f"unestablished exposure_hours ({exp_t} vs {exp_r})")
+    elif abs(exp_t - exp_r) > 1e-9:
+        condition_mismatches.append(f"exposure_hours ({exp_t} != {exp_r})")
+    if condition_mismatches and not allow_condition_mismatch:
+        raise ValueError(
+            f"Context contrast condition mismatch ({', '.join(condition_mismatches)}); "
+            "pass allow_condition_mismatch=True only for exploratory cross-condition comparisons."
+        )
+
+    scale_t = rec_t.expression_scale or DATASET_REGISTRY.get(m_t.dataset, {}).get("expression_scale") or ""
+    scale_r = rec_r.expression_scale or DATASET_REGISTRY.get(m_r.dataset, {}).get("expression_scale") or ""
+    scale_unestablished = (scale_t in _UNESTABLISHED_SCALES) or (scale_r in _UNESTABLISHED_SCALES)
+    scale_mismatch = bool(scale_t != scale_r or scale_unestablished)
+    if scale_mismatch and not allow_scale_mismatch:
+        raise ValueError(
+            f"Incompatible or unestablished expression scale between target ('{scale_t}') and "
+            f"reference ('{scale_r}'); establish compatible release-specific units or pass allow_scale_mismatch=True."
+        )
+
+    vt = store_target.load_vectors(rec_t.item_id, record=rec_t)
+    vr = store_ref.load_vectors(rec_r.item_id, record=rec_r)
+    genes_t = decode_gene_array(vt["genes"])
+    genes_r = decode_gene_array(vr["genes"])
+    mask_t = _load_item_measured_mask(store_target, rec_t.cell_idx, genes_t)
+    mask_r = _load_item_measured_mask(store_ref, rec_r.cell_idx, genes_r)
+
+    g2i_t = {g.upper(): i for i, g in enumerate(genes_t) if g.upper() in mask_t}
+    g2i_r = {g.upper(): i for i, g in enumerate(genes_r) if g.upper() in mask_r}
+    shared_genes = sorted(set(g2i_t) & set(g2i_r))
+    target_only = sorted(set(g2i_t) - set(g2i_r))
+    ref_only = sorted(set(g2i_r) - set(g2i_t))
+    union_n = len(set(g2i_t) | set(g2i_r))
+
+    if not shared_genes:
+        return {
+            "contrast_available": False,
+            "target_item_id": item_id_target,
+            "ref_item_id": item_id_ref,
+            "target_scale": scale_t,
+            "ref_scale": scale_r,
+            "scale_mismatch": scale_mismatch,
+            "exploratory_scale_override": bool(scale_mismatch and allow_scale_mismatch),
+            "exploratory_condition_override": bool(condition_mismatches and allow_condition_mismatch),
+            "condition_mismatches": condition_mismatches,
+            "n_shared_measured": 0,
+            "n_target_only_measured": len(target_only),
+            "n_ref_only_measured": len(ref_only),
+            "jaccard_measured": 0.0,
+            "mask_mismatch": bool(target_only or ref_only),
+            "l2_context_contrast": None,
+            "programs": None,
+            "top_selective_up": [],
+            "top_selective_down": [],
+        }
+
+    idx_t = np.asarray([g2i_t[g] for g in shared_genes], dtype=np.int64)
+    idx_r = np.asarray([g2i_r[g] for g in shared_genes], dtype=np.int64)
+    pb_t = vt["predicted_expr"].astype(np.float64)[idx_t] - vt["baseline"].astype(np.float64)[idx_t]
+    pb_r = vr["predicted_expr"].astype(np.float64)[idx_r] - vr["baseline"].astype(np.float64)[idx_r]
+    delta_ctx = pb_t - pb_r
+    zeros = np.zeros_like(delta_ctx)
+
+    sig_target = score_linear_signature(shared_genes, delta_ctx, zeros, target_signature)
+    sig_death = score_linear_signature(shared_genes, delta_ctx, zeros, death_signature)
+    sig_prolif = score_linear_signature(shared_genes, delta_ctx, zeros, proliferation_signature)
+
+    order_desc = np.argsort(-delta_ctx, kind="mergesort")
+    order_asc = np.argsort(delta_ctx, kind="mergesort")
+    top_up = [
+        {"gene": shared_genes[int(i)], "context_delta": round(float(delta_ctx[int(i)]), 6)}
+        for i in order_desc[:top_n]
+        if delta_ctx[int(i)] > 0.0
+    ]
+    top_down = [
+        {"gene": shared_genes[int(i)], "context_delta": round(float(delta_ctx[int(i)]), 6)}
+        for i in order_asc[:top_n]
+        if delta_ctx[int(i)] < 0.0
+    ]
+
+    return {
+        "contrast_available": True,
+        "target_item_id": item_id_target,
+        "ref_item_id": item_id_ref,
+        "target_cell_line": rec_t.cell_line,
+        "ref_cell_line": rec_r.cell_line,
+        "target_scale": scale_t,
+        "ref_scale": scale_r,
+        "scale_mismatch": scale_mismatch,
+        "exploratory_scale_override": bool(scale_mismatch and allow_scale_mismatch),
+        "exploratory_condition_override": bool(condition_mismatches and allow_condition_mismatch),
+        "condition_mismatches": condition_mismatches,
+        "n_shared_measured": len(shared_genes),
+        "n_target_only_measured": len(target_only),
+        "n_ref_only_measured": len(ref_only),
+        "jaccard_measured": round(len(shared_genes) / union_n, 6) if union_n else 0.0,
+        "mask_mismatch": bool(target_only or ref_only),
+        "l2_context_contrast": round(float(np.linalg.norm(delta_ctx)), 6),
+        "max_abs_context_contrast": round(float(np.max(np.abs(delta_ctx))), 6),
+        "programs": {
+            "target": sig_target,
+            "death": sig_death,
+            "proliferation": sig_prolif,
+        },
+        "top_selective_up": top_up,
+        "top_selective_down": top_down,
+    }

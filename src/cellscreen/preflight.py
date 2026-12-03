@@ -434,15 +434,41 @@ def run_preflight(
             revision=manifest.asset_revision,
         )
         ctrl_cache: dict[int, ControlCellData] = dict(control_cells or {})
+        pack_cells: dict[int, ControlCellData] | None = None
+        if manifest.controls_pack_file:
+            # Pinned controls pack ALWAYS takes precedence over injected caches!
+            pack_cells = store.load_controls_pack_cells(manifest)
+            if pack_cells is None:
+                raise RuntimeError(
+                    f"Manifest declares controls_pack_file='{manifest.controls_pack_file}' "
+                    "but controls pack could not be loaded."
+                )
         kg_cache = kg_sentences
         sort_mode = manifest.effective_prompt_sort_mode()
         dir_mode = manifest.effective_crispr_direction_mode()
 
         for spec in manifest.perturbations:
             cidx = spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
-            if cidx not in ctrl_cache:
-                ctrl_cache[cidx] = am.load_control_cell(manifest.dataset, cidx)
-            cell = ctrl_cache[cidx]
+            if pack_cells is not None:
+                if cidx not in pack_cells:
+                    raise KeyError(
+                        f"cell_idx={cidx} for item '{spec.item_id}' not found in portable controls pack "
+                        f"'{manifest.controls_pack_file}' (refusing to fall back to built-in HF controls)."
+                    )
+                cell = pack_cells[cidx]
+                if (
+                    cell.qualification_status != "scale_validated"
+                    and not manifest.allow_unvalidated_reference
+                ):
+                    errors.append(
+                        f"Controls pack '{manifest.controls_pack_file}' has qualification_status="
+                        f"'{cell.qualification_status}' (not 'scale_validated') for item '{spec.item_id}'. "
+                        "Pass --allow-unvalidated-reference (or set allow_unvalidated_reference=True) for exploratory runs."
+                    )
+            else:
+                if cidx not in ctrl_cache:
+                    ctrl_cache[cidx] = am.load_control_cell(manifest.dataset, cidx)
+                cell = ctrl_cache[cidx]
             if kg_cache is None and any(
                 c.modality in ("crispr", "cytokine") and not c.kg_sentence
                 for c in spec.as_components()

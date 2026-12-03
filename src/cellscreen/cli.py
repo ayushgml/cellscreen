@@ -270,6 +270,18 @@ def init_cmd(
     server_url: str | None = typer.Option(None, "--server-url", help="Override local MLX server URL"),
     temperature: float | None = typer.Option(None, "--temperature"),
     max_tokens: int | None = typer.Option(None, "--max-tokens"),
+    controls_file: Path | None = typer.Option(
+        None,
+        "--controls-file",
+        exists=True,
+        readable=True,
+        help="Optional custom controls file (.json/.csv/.tsv/.parquet/.h5ad) imported into <run_dir>/controls_pack.json",
+    ),
+    allow_unvalidated_reference: bool = typer.Option(
+        False,
+        "--allow-unvalidated-reference",
+        help="Explicitly opt into exploratory runs with reference_unavailable custom controls",
+    ),
     overwrite: bool = typer.Option(False, "--overwrite"),
     reset_results: bool = typer.Option(
         False,
@@ -333,12 +345,74 @@ def init_cmd(
         raise typer.BadParameter(f"Unknown dataset '{manifest.dataset}'. Choose from: {valid}")
 
     store = RunStore(run_dir)
-    store.init(
-        manifest,
-        overwrite=overwrite,
-        reset_results=reset_results,
-        archive_existing=archive_existing,
-    )
+    if controls_file is not None:
+        import tempfile
+
+        from cellscreen.controls import (
+            import_controls_file,
+            is_controls_pack_file,
+            load_controls_pack,
+        )
+        from cellscreen.store import compute_file_sha256, compute_gene_order_sha256
+
+        if is_controls_pack_file(controls_file):
+            # Preserve an already-imported controls_pack.json byte-for-byte under lock!
+            verified_cells = load_controls_pack(controls_file, expected_dataset=manifest.dataset)
+            first_cell = next(iter(verified_cells.values()))
+            pack_sha = compute_file_sha256(controls_file)
+            genes_sha = compute_gene_order_sha256(first_cell.genes)
+            manifest = manifest.model_copy(
+                update={
+                    "controls_pack_file": "controls_pack.json",
+                    "control_pack_sha256": pack_sha,
+                    "expected_genes_sha256": genes_sha,
+                    "control_qualification_status": first_cell.qualification_status,
+                    "allow_unvalidated_reference": allow_unvalidated_reference,
+                }
+            )
+            manifest = RunManifest.model_validate(manifest.model_dump())
+            store.init(
+                manifest,
+                overwrite=overwrite,
+                reset_results=reset_results,
+                archive_existing=archive_existing,
+                staged_controls_pack=controls_file,
+            )
+        else:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                staged_pack = Path(tmp_dir) / "controls_pack.json"
+                pack_info = import_controls_file(
+                    controls_file,
+                    dataset=manifest.dataset,
+                    output_pack_path=staged_pack,
+                    load_hf_mean_deltas=True,
+                    asset_repo_id=manifest.effective_asset_repo_id(),
+                    asset_revision=manifest.asset_revision,
+                )
+                manifest = manifest.model_copy(
+                    update={
+                        "controls_pack_file": "controls_pack.json",
+                        "control_pack_sha256": pack_info["pack_sha256"],
+                        "expected_genes_sha256": pack_info["gene_order_sha256"],
+                        "control_qualification_status": pack_info["qualification_status"],
+                        "allow_unvalidated_reference": allow_unvalidated_reference,
+                    }
+                )
+                manifest = RunManifest.model_validate(manifest.model_dump())
+                store.init(
+                    manifest,
+                    overwrite=overwrite,
+                    reset_results=reset_results,
+                    archive_existing=archive_existing,
+                    staged_controls_pack=staged_pack,
+                )
+    else:
+        store.init(
+            manifest,
+            overwrite=overwrite,
+            reset_results=reset_results,
+            archive_existing=archive_existing,
+        )
     console.print(
         f"[green]Initialized run[/green] [bold]{manifest.run_id}[/bold] at {store.run_dir} "
         f"({len(manifest.perturbations)} perturbations, dataset={manifest.dataset})."
@@ -623,3 +697,216 @@ def install_skills_cmd(
             console.print(f"[cyan]Would install[/cyan] {res.agent} skill -> {res.destination}")
         else:
             console.print(f"[yellow]Skipped[/yellow] {res.agent} ({res.destination}): {res.note}")
+
+
+# ---------------------------------------------------------------------------
+# Gate 3 CLI commands: controls import, match, eval, export-h5ad
+# ---------------------------------------------------------------------------
+
+controls_app = typer.Typer(
+    help="Import and inspect portable same-assay custom control packs (WS-3).",
+    no_args_is_help=True,
+)
+app.add_typer(controls_app, name="controls")
+
+
+@controls_app.command("import")
+def controls_import_cmd(
+    source_file: Path = typer.Argument(
+        ...,
+        exists=True,
+        readable=True,
+        help="Input controls file (.json, .csv, .tsv, .parquet, or .h5ad)",
+    ),
+    dataset: str = typer.Option(..., "--dataset", "-d", help="Target CellGemma decoder dataset"),
+    output: Path = typer.Option(
+        Path("controls_pack.json"),
+        "--output",
+        "-o",
+        help="Destination portable controls_pack.json path",
+    ),
+    input_scale: str = typer.Option(
+        "auto",
+        "--input-scale",
+        help="Input expression scale: 'auto', 'raw_counts' (applies Table M.4 pseudobulk+ln1p), or 'pretransformed'",
+    ),
+    mean_deltas_file: Path | None = typer.Option(
+        None,
+        "--mean-deltas",
+        exists=True,
+        readable=True,
+        help="Optional explicit mean_delta_global.json (defaults to cached HF decoder asset if available)",
+    ),
+    hgnc_tsv: Path | None = typer.Option(
+        None, "--hgnc-tsv", exists=True, readable=True, help="Optional HGNC TSV for alias normalization"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON metadata"),
+) -> None:
+    """Validate and convert custom same-assay controls into a portable controls_pack.json."""
+    from cellscreen.controls import import_controls_file
+    from cellscreen.priors import HGNCResolver
+
+    if input_scale not in ("auto", "raw_counts", "pretransformed"):
+        raise typer.BadParameter("--input-scale must be 'auto', 'raw_counts', or 'pretransformed'.")
+    md_map = json.loads(mean_deltas_file.read_text(encoding="utf-8")) if mean_deltas_file else None
+    hgnc = HGNCResolver.from_tsv(hgnc_tsv) if hgnc_tsv is not None else None
+    info = import_controls_file(
+        source_file,
+        dataset=dataset,
+        output_pack_path=output,
+        mean_deltas=md_map,
+        load_hf_mean_deltas=(md_map is None),
+        hgnc=hgnc,
+        input_scale=input_scale,  # type: ignore[arg-type]
+    )
+    if as_json:
+        typer.echo(json.dumps(info, indent=2))
+    else:
+        console.print(
+            f"[green]Imported controls pack:[/green] {info['pack_path']} "
+            f"(dataset={info['dataset']}, cells={info['n_cells']}, genes={info['n_genes']}, "
+            f"status={info['qualification_status']}, mean_delta={info['mean_delta_source']}, sha256={info['pack_sha256'][:12]})"
+        )
+
+
+@app.command("match")
+def match_cmd(
+    run_dirs: list[Path] = typer.Argument(..., help="One or more CellScreen run directories"),
+    signature: Path | None = typer.Option(
+        None,
+        "--signature",
+        "-s",
+        exists=True,
+        readable=True,
+        help="Directional signature JSON file with up_genes / down_genes",
+    ),
+    up: list[str] | None = typer.Option(None, "--up", help="Disease-up gene symbol (repeatable)"),
+    down: list[str] | None = typer.Option(None, "--down", help="Disease-down gene symbol (repeatable)"),
+    name: str = typer.Option("query_signature", "--name", help="Signature name when passing --up/--down"),
+    allow_mixed_provenance: bool = typer.Option(False, "--allow-mixed-provenance"),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Optional JSON output path"),
+    as_json: bool = typer.Option(False, "--json", help="Emit full JSON to stdout"),
+) -> None:
+    """Zero-LLM directional signature reversal ranking over saved p - b vectors across runs."""
+    from cellscreen.match import DirectionalSignature, match_signature_across_runs
+
+    if signature is not None:
+        sig = DirectionalSignature.from_json_file(signature)
+    elif up or down:
+        sig = DirectionalSignature(name=name, up_genes=list(up or []), down_genes=list(down or []))
+    else:
+        raise typer.BadParameter("Provide either --signature <file.json> or --up / --down genes.")
+
+    res = match_signature_across_runs(
+        run_dirs,
+        sig,
+        allow_mixed_provenance=allow_mixed_provenance,
+    )
+    if output is not None:
+        out_p = output.expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+
+    table = Table(title=f"Signature Reversal Match · {sig.name} (universe={res['shared_measured_universe_size']})")
+    table.add_column("Run")
+    table.add_column("Label", style="bold")
+    table.add_column("Rev(p−b)", justify="right")
+    table.add_column("Rev(b−c)", justify="right")
+    table.add_column("RGES(p−b)", justify="right")
+    table.add_column("Szalai")
+    for c in res["candidates"][:20]:
+        r_pb = f"{c['reversal_linear_p_minus_b']:+.4f}" if c["reversal_linear_p_minus_b"] is not None else "N/A"
+        r_bc = f"{c['reversal_linear_b_minus_c']:+.4f}" if c["reversal_linear_b_minus_c"] is not None else "N/A"
+        rges = f"{c['rges_p_minus_b']:+.4f}" if c["rges_p_minus_b"] is not None else "N/A"
+        v_st = c["szalai_viability_status"]
+        flag = (
+            "[yellow]viability[/yellow]"
+            if v_st == "flagged"
+            else ("[dim]unmeasured[/dim]" if v_st == "coverage_unavailable" else "ok")
+        )
+        table.add_row(c["run_id"], c["label"], r_pb, r_bc, rges, flag)
+    console.print(table)
+
+
+@app.command("eval")
+def eval_cmd(
+    run_dirs: list[Path] = typer.Argument(..., help="One or more run directories containing validated predictions"),
+    truth: Path = typer.Option(..., "--truth", "-t", exists=True, readable=True, help="Measured truth JSON"),
+    train: Path | None = typer.Option(
+        None, "--train", exists=True, readable=True, help="Training-only JSON for disjoint Ridge baseline"
+    ),
+    allow_single_dataset: bool = typer.Option(
+        False,
+        "--allow-single-dataset",
+        help="Exploratory single-dataset eval (default requires BOTH tahoe and sciplex + promotion eligibility)",
+    ),
+    exploratory: bool = typer.Option(
+        False,
+        "--exploratory",
+        help="Allow exploratory numerical pass (exit 0 even when promotion_eligible=False)",
+    ),
+    allow_mixed_provenance: bool = typer.Option(False, "--allow-mixed-provenance"),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Optional eval.json output path"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+) -> None:
+    """Run Section 4A Endpoint 2 measured held-out evaluation against identity, mean-shift, and Ridge."""
+    from cellscreen.eval import DEFAULT_ENDPOINT2_DATASETS, evaluate_run_against_truth
+
+    is_exploratory_mode = bool(allow_single_dataset or exploratory)
+    report = evaluate_run_against_truth(
+        run_dirs,
+        truth,
+        train_file=train,
+        required_datasets=None if allow_single_dataset else DEFAULT_ENDPOINT2_DATASETS,
+        allow_single_dataset=allow_single_dataset,
+        allow_mixed_provenance=allow_mixed_provenance,
+    )
+    if output is not None:
+        out_p = output.expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if as_json:
+        typer.echo(json.dumps(report, indent=2))
+    else:
+        if report["promotion_eligible"]:
+            badge = "[green]PASS (promotion_eligible=True)[/green]"
+        elif is_exploratory_mode and report.get("exploratory_passed"):
+            badge = "[yellow]EXPLORATORY PASS (promotion_eligible=False)[/yellow]"
+        else:
+            badge = "[red]FAIL (promotion_eligible=False)[/red]"
+        console.print(f"[bold]CellScreen Eval ({report['run_id']}):[/bold] {badge}")
+        for ds, ds_rep in report["datasets"].items():
+            console.print(f"  - {ds}: status={ds_rep['status']} (n_units={ds_rep['n_units']})")
+            for reason in ds_rep.get("reasons", []):
+                console.print(f"    [yellow]•[/yellow] {reason}")
+        if not report["promotion_eligible"] and report.get("promotion_blockers"):
+            console.print("  [bold yellow]Promotion blockers:[/bold yellow]")
+            for blocker in report["promotion_blockers"]:
+                console.print(f"    [red]•[/red] {blocker}")
+    ok_exit = bool(report["promotion_eligible"]) or (
+        is_exploratory_mode and bool(report.get("exploratory_passed"))
+    )
+    if not ok_exit:
+        raise typer.Exit(code=1)
+
+
+@app.command("export-h5ad")
+def export_h5ad_cmd(
+    run_dir: Path = typer.Argument(..., help="Run directory to export"),
+    output: Path = typer.Option(..., "--output", "-o", help="Output .h5ad path"),
+    no_controls: bool = typer.Option(False, "--no-controls", help="Omit explicit control rows"),
+    allow_mixed_provenance: bool = typer.Option(False, "--allow-mixed-provenance"),
+) -> None:
+    """Export validated run vectors and layers to AnnData .h5ad (requires `[anndata]` extra)."""
+    from cellscreen.export import export_run_h5ad
+
+    out_path = export_run_h5ad(
+        run_dir,
+        output,
+        include_controls=not no_controls,
+        allow_mixed_provenance=allow_mixed_provenance,
+    )
+    console.print(f"[green]Exported AnnData .h5ad:[/green] {out_path}")

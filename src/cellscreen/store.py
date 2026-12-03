@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -126,6 +127,260 @@ def compute_gene_order_sha256(genes: list[str]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+@contextlib.contextmanager
+def acquire_path_lock(target_path: Path, *, non_blocking: bool = False) -> Iterator[None]:
+    """Acquire an OS advisory flock scoped to a target file path before any run markers exist."""
+    resolved = target_path.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = resolved.parent / f".{resolved.name}.lock"
+    fh = lock_file.open("a+", encoding="utf-8")
+    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+    try:
+        fcntl.flock(fh.fileno(), flags)
+    except BlockingIOError as exc:
+        fh.close()
+        raise RuntimeError(f"Another process holds the publication lock on {resolved}.") from exc
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def validate_vector_bytes_with_arrays(
+    raw_bytes: bytes,
+    path: Path,
+    *,
+    expected_genes: list[str] | None = None,
+    expected_genes_sha256: str | None = None,
+    trusted_control_genes: list[str] | None = None,
+    expected_sha256: str | None = None,
+    tol: float = 1e-6,
+) -> tuple[VectorValidationResult, dict[str, Any] | None]:
+    """Validate in-memory NPZ bytes ONCE (SHA-256, unique genes, dtypes, finiteness, 1e-6 contrasts).
+
+    Returns ``(VectorValidationResult, decoded_payload_or_None)`` from those exact verified bytes.
+    """
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    if expected_sha256 is not None and actual_sha != expected_sha256:
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                error=f"SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}",
+            ),
+            None,
+        )
+
+    try:
+        with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as data:
+            missing = [k for k in REQUIRED_VECTOR_KEYS if k not in data.files]
+            if missing:
+                return (
+                    VectorValidationResult(
+                        is_valid=False,
+                        path=path,
+                        sha256=actual_sha,
+                        error=f"Missing required NPZ arrays: {', '.join(missing)}",
+                    ),
+                    None,
+                )
+            genes = data["genes"]
+            ctrl = data["ctrl_expr"]
+            base = data["baseline"]
+            pred = data["predicted_expr"]
+            lfc = data["predicted_lfc"]
+    except Exception as exc:  # noqa: BLE001
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                error=f"Corrupt NPZ archive: {exc}",
+            ),
+            None,
+        )
+
+    try:
+        decoded_genes = decode_gene_array(genes)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                error=str(exc),
+            ),
+            None,
+        )
+
+    n_genes = len(decoded_genes)
+    if any(not g for g in decoded_genes):
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                n_genes=n_genes,
+                error="Empty gene identifier found in NPZ archive",
+            ),
+            None,
+        )
+    if len(set(decoded_genes)) != n_genes:
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                n_genes=n_genes,
+                error="Duplicate gene identifiers found in NPZ archive",
+            ),
+            None,
+        )
+
+    converted: dict[str, np.ndarray] = {}
+    for name, arr in (
+        ("ctrl_expr", ctrl),
+        ("baseline", base),
+        ("predicted_expr", pred),
+        ("predicted_lfc", lfc),
+    ):
+        is_real_num = np.issubdtype(arr.dtype, np.floating) or np.issubdtype(
+            arr.dtype, np.integer
+        )
+        if arr.ndim != 1 or arr.size != n_genes or not is_real_num:
+            return (
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    sha256=actual_sha,
+                    n_genes=n_genes,
+                    error=f"Invalid real numeric array '{name}': shape={arr.shape}, dtype={arr.dtype}",
+                ),
+                None,
+            )
+        with np.errstate(over="ignore", invalid="ignore"):
+            arr_f32 = arr.astype(np.float32)
+        if not np.all(np.isfinite(arr_f32)):
+            return (
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    sha256=actual_sha,
+                    n_genes=n_genes,
+                    error=f"Non-finite or float32-overflowed values in '{name}'",
+                ),
+                None,
+            )
+        converted[name] = arr_f32
+
+    if expected_genes is not None:
+        exp_genes = [g.upper() for g in expected_genes]
+        if decoded_genes != exp_genes:
+            return (
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    sha256=actual_sha,
+                    n_genes=n_genes,
+                    error="Gene ordering or membership does not match expected control gene list",
+                ),
+                None,
+            )
+    if (
+        expected_genes_sha256 is not None
+        and compute_gene_order_sha256(decoded_genes) != expected_genes_sha256
+    ):
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                n_genes=n_genes,
+                error="Gene ordering digest does not match manifest expected_genes_sha256",
+            ),
+            None,
+        )
+    if trusted_control_genes is not None:
+        ctrl_upper = [g.upper() for g in trusted_control_genes]
+        if decoded_genes != ctrl_upper:
+            return (
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    sha256=actual_sha,
+                    n_genes=n_genes,
+                    error="Gene membership, length, or ordering does not match trusted control gene list",
+                ),
+                None,
+            )
+
+    ctrl_f = converted["ctrl_expr"]
+    base_f = converted["baseline"]
+    pred_f = converted["predicted_expr"]
+    lfc_f = converted["predicted_lfc"]
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        direct_lfc = pred_f - ctrl_f
+        decomp_lfc = (pred_f - base_f) + (base_f - ctrl_f)
+        if not (np.all(np.isfinite(direct_lfc)) and np.all(np.isfinite(decomp_lfc))):
+            return (
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    sha256=actual_sha,
+                    n_genes=n_genes,
+                    error="Non-finite contrast values computed from float32 arrays",
+                ),
+                None,
+            )
+        max_lfc_err = float(np.max(np.abs(direct_lfc - lfc_f)))
+        max_decomp_err = float(np.max(np.abs(decomp_lfc - lfc_f)))
+
+    if (
+        not math.isfinite(max_lfc_err)
+        or not math.isfinite(max_decomp_err)
+        or max_lfc_err > tol
+        or max_decomp_err > tol
+    ):
+        return (
+            VectorValidationResult(
+                is_valid=False,
+                path=path,
+                sha256=actual_sha,
+                n_genes=n_genes,
+                max_lfc_err=max_lfc_err,
+                max_decomp_err=max_decomp_err,
+                error=(
+                    f"Vector contrast identity failed (tol={tol}): "
+                    f"max_lfc_err={max_lfc_err:.3e}, max_decomp_err={max_decomp_err:.3e}"
+                ),
+            ),
+            None,
+        )
+
+    res = VectorValidationResult(
+        is_valid=True,
+        path=path,
+        sha256=actual_sha,
+        n_genes=n_genes,
+        max_lfc_err=max_lfc_err,
+        max_decomp_err=max_decomp_err,
+    )
+    payload = {
+        "genes": decoded_genes,
+        "ctrl_expr": ctrl_f,
+        "baseline": base_f,
+        "predicted_expr": pred_f,
+        "predicted_lfc": lfc_f,
+    }
+    return res, payload
+
+
 def validate_vector_archive(
     npz_path: str | Path,
     *,
@@ -143,179 +398,20 @@ def validate_vector_archive(
             path=path,
             error=f"Vector archive not found: {path}",
         )
-
     try:
-        actual_sha = compute_file_sha256(path)
+        raw_bytes = path.read_bytes()
     except OSError as exc:
         return VectorValidationResult(is_valid=False, path=path, error=f"Read error: {exc}")
-
-    if expected_sha256 is not None and actual_sha != expected_sha256:
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            error=f"SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}",
-        )
-
-    try:
-        with np.load(path, allow_pickle=False) as data:
-            missing = [k for k in REQUIRED_VECTOR_KEYS if k not in data.files]
-            if missing:
-                return VectorValidationResult(
-                    is_valid=False,
-                    path=path,
-                    sha256=actual_sha,
-                    error=f"Missing required NPZ arrays: {', '.join(missing)}",
-                )
-            genes = data["genes"]
-            ctrl = data["ctrl_expr"]
-            base = data["baseline"]
-            pred = data["predicted_expr"]
-            lfc = data["predicted_lfc"]
-    except Exception as exc:  # noqa: BLE001
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            error=f"Corrupt NPZ archive: {exc}",
-        )
-
-    try:
-        decoded_genes = decode_gene_array(genes)
-    except (ValueError, UnicodeDecodeError) as exc:
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            error=str(exc),
-        )
-
-    n_genes = len(decoded_genes)
-    if any(not g for g in decoded_genes):
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            n_genes=n_genes,
-            error="Empty gene identifier found in NPZ archive",
-        )
-    if len(set(decoded_genes)) != n_genes:
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            n_genes=n_genes,
-            error="Duplicate gene identifiers found in NPZ archive",
-        )
-
-    converted: dict[str, np.ndarray] = {}
-    for name, arr in (
-        ("ctrl_expr", ctrl),
-        ("baseline", base),
-        ("predicted_expr", pred),
-        ("predicted_lfc", lfc),
-    ):
-        is_real_num = np.issubdtype(arr.dtype, np.floating) or np.issubdtype(
-            arr.dtype, np.integer
-        )
-        if arr.ndim != 1 or arr.size != n_genes or not is_real_num:
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                sha256=actual_sha,
-                n_genes=n_genes,
-                error=f"Invalid real numeric array '{name}': shape={arr.shape}, dtype={arr.dtype}",
-            )
-        with np.errstate(over="ignore", invalid="ignore"):
-            arr_f32 = arr.astype(np.float32)
-        if not np.all(np.isfinite(arr_f32)):
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                sha256=actual_sha,
-                n_genes=n_genes,
-                error=f"Non-finite or float32-overflowed values in '{name}'",
-            )
-        converted[name] = arr_f32
-
-    if expected_genes is not None:
-        exp_genes = [g.upper() for g in expected_genes]
-        if decoded_genes != exp_genes:
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                sha256=actual_sha,
-                n_genes=n_genes,
-                error="Gene ordering or membership does not match expected control gene list",
-            )
-    if (
-        expected_genes_sha256 is not None
-        and compute_gene_order_sha256(decoded_genes) != expected_genes_sha256
-    ):
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            n_genes=n_genes,
-            error="Gene ordering digest does not match manifest expected_genes_sha256",
-        )
-    if trusted_control_genes is not None:
-        ctrl_upper = [g.upper() for g in trusted_control_genes]
-        if decoded_genes != ctrl_upper:
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                sha256=actual_sha,
-                n_genes=n_genes,
-                error="Gene membership, length, or ordering does not match trusted control gene list",
-            )
-
-    ctrl_f = converted["ctrl_expr"]
-    base_f = converted["baseline"]
-    pred_f = converted["predicted_expr"]
-    lfc_f = converted["predicted_lfc"]
-
-    with np.errstate(over="ignore", invalid="ignore"):
-        direct_lfc = pred_f - ctrl_f
-        decomp_lfc = (pred_f - base_f) + (base_f - ctrl_f)
-        if not (np.all(np.isfinite(direct_lfc)) and np.all(np.isfinite(decomp_lfc))):
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                sha256=actual_sha,
-                n_genes=n_genes,
-                error="Non-finite contrast values computed from float32 arrays",
-            )
-        max_lfc_err = float(np.max(np.abs(direct_lfc - lfc_f)))
-        max_decomp_err = float(np.max(np.abs(decomp_lfc - lfc_f)))
-
-    if (
-        not math.isfinite(max_lfc_err)
-        or not math.isfinite(max_decomp_err)
-        or max_lfc_err > tol
-        or max_decomp_err > tol
-    ):
-        return VectorValidationResult(
-            is_valid=False,
-            path=path,
-            sha256=actual_sha,
-            n_genes=n_genes,
-            max_lfc_err=max_lfc_err,
-            max_decomp_err=max_decomp_err,
-            error=(
-                f"Vector contrast identity failed (tol={tol}): "
-                f"max_lfc_err={max_lfc_err:.3e}, max_decomp_err={max_decomp_err:.3e}"
-            ),
-        )
-
-    return VectorValidationResult(
-        is_valid=True,
-        path=path,
-        sha256=actual_sha,
-        n_genes=n_genes,
-        max_lfc_err=max_lfc_err,
-        max_decomp_err=max_decomp_err,
+    res, _ = validate_vector_bytes_with_arrays(
+        raw_bytes,
+        path,
+        expected_genes=expected_genes,
+        expected_genes_sha256=expected_genes_sha256,
+        trusted_control_genes=trusted_control_genes,
+        expected_sha256=expected_sha256,
+        tol=tol,
     )
+    return res
 
 
 def validate_control_pins(
@@ -360,6 +456,61 @@ class RunStore:
     def __init__(self, run_dir: str | Path) -> None:
         self.run_dir = Path(run_dir).expanduser().resolve()
         self._cached_control_genes: dict[tuple[str | None, str | None, str, int], list[str] | None] = {}
+        self._cached_controls_pack: tuple[Path, int, int, str | None, str, dict[int, ControlCellData]] | None = None
+
+    def resolve_controls_pack_path(self, manifest: RunManifest) -> Path | None:
+        """Resolve a manifest's run-relative controls_pack_file strictly inside self.run_dir."""
+        if not manifest.controls_pack_file:
+            return None
+        raw = manifest.controls_pack_file
+        if Path(raw).is_absolute() or ".." in Path(raw).parts or "\\" in raw or "\x00" in raw:
+            raise ValueError(f"Unsafe controls_pack_file path '{raw}': must be run-relative inside {self.run_dir}.")
+        candidate = (self.run_dir / raw).resolve()
+        run_root = self.run_dir.resolve()
+        if candidate == run_root or run_root not in candidate.parents:
+            raise ValueError(f"Unsafe controls_pack_file path '{raw}': escapes run directory.")
+        return candidate
+
+    def load_controls_pack_cells(self, manifest: RunManifest) -> dict[int, ControlCellData] | None:
+        """Load verified ControlCellData map from the run's portable controls_pack.json (stat-cached)."""
+        pack_path = self.resolve_controls_pack_path(manifest)
+        if pack_path is None:
+            return None
+        if not manifest.control_pack_sha256:
+            raise ValueError(
+                f"Manifest for '{manifest.run_id}' declares controls_pack_file='{manifest.controls_pack_file}' "
+                "without pinning control_pack_sha256."
+            )
+        if not pack_path.is_file():
+            raise FileNotFoundError(f"Controls pack not found: {pack_path}")
+        st = pack_path.stat()
+        cached = self._cached_controls_pack
+        if (
+            cached is not None
+            and cached[0] == pack_path
+            and cached[1] == st.st_mtime_ns
+            and cached[2] == st.st_size
+            and cached[3] == manifest.control_pack_sha256
+            and cached[4] == manifest.dataset
+        ):
+            return cached[5]
+
+        from cellscreen.controls import load_controls_pack
+
+        cells = load_controls_pack(
+            pack_path,
+            expected_sha256=manifest.control_pack_sha256,
+            expected_dataset=manifest.dataset,
+        )
+        self._cached_controls_pack = (
+            pack_path,
+            st.st_mtime_ns,
+            st.st_size,
+            manifest.control_pack_sha256,
+            manifest.dataset,
+            cells,
+        )
+        return cells
 
     def _get_offline_control_genes(
         self,
@@ -369,6 +520,16 @@ class RunStore:
         asset_repo_id: str | None = None,
         revision: str | None = None,
     ) -> list[str] | None:
+        if self.exists():
+            m = self.load_manifest()
+            if m.controls_pack_file:
+                # Fail closed on pack load/hash/missing-cell errors: NEVER fall back to built-in HF controls!
+                pack_cells = self.load_controls_pack_cells(m)
+                if pack_cells is None or cell_idx not in pack_cells:
+                    raise KeyError(
+                        f"cell_idx={cell_idx} not found in portable controls pack '{m.controls_pack_file}'."
+                    )
+                return list(pack_cells[cell_idx].genes)
         key = (asset_repo_id, revision, dataset, cell_idx)
         if key in self._cached_control_genes:
             return self._cached_control_genes[key]
@@ -426,6 +587,7 @@ class RunStore:
         overwrite: bool = False,
         reset_results: bool = False,
         archive_existing: bool = False,
+        staged_controls_pack: Path | None = None,
     ) -> RunManifest:
         """Create a new run directory and atomically write manifest.json under `.run.lock`.
 
@@ -434,13 +596,93 @@ class RunStore:
         results cannot silently collide with a new manifest.
         """
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        with self.acquire_lock():
+        pack_lock_target = self.resolve_controls_pack_path(manifest) if manifest.controls_pack_file else None
+        existing_pack_candidate = self.run_dir / "controls_pack.json"
+        run_root_resolved = self.run_dir.resolve()
+        # Collect ALL pack paths that may be written or moved (including existing controls_pack.json on archive_existing!)
+        path_lock_targets: list[Path] = sorted(
+            {
+                *(p.resolve() for p in (pack_lock_target,) if p is not None),
+                *(
+                    (existing_pack_candidate.resolve(),)
+                    if archive_existing
+                    else ()
+                ),
+            },
+            key=lambda p: str(p),
+        )
+        # Strict lock ordering matching import_controls_file (zero deadlock):
+        # 1. ALL target pack path locks FIRST (sorted lexicographically)
+        # 2. ALL owning run roots (outer ancestors + self.run_dir + any nested sub-run) outermost-to-innermost!
+        with contextlib.ExitStack() as init_locks:
+            outer_ancestors: list[Path] = []
+            if path_lock_targets:
+                for p_lock in path_lock_targets:
+                    init_locks.enter_context(acquire_path_lock(p_lock))
+                cand_roots = [
+                    anc
+                    for p_lock in path_lock_targets
+                    for anc in (p_lock.parent, *p_lock.parent.parents)
+                    if anc != run_root_resolved
+                    and ((anc / "manifest.json").exists() or (anc / ".run.lock").exists())
+                ]
+                outer_ancestors = sorted(set(cand_roots), key=lambda p: len(p.parts))
+                all_lock_roots = sorted({*outer_ancestors, run_root_resolved}, key=lambda p: len(p.parts))
+                for root in all_lock_roots:
+                    if root == run_root_resolved:
+                        init_locks.enter_context(self.acquire_lock())
+                    else:
+                        init_locks.enter_context(RunStore(root).acquire_lock())
+            else:
+                init_locks.enter_context(self.acquire_lock())
+
+            # Check ALL outer ancestor pins BEFORE any archive/reset/mutation, validating each
+            # ancestor manifest with RunStore.load_manifest() so unreadable/invalid manifests fail closed!
+            protected_targets: set[Path] = set()
+            if pack_lock_target is not None and staged_controls_pack is not None:
+                protected_targets.add(pack_lock_target.resolve())
+            if archive_existing and existing_pack_candidate.exists():
+                protected_targets.add(existing_pack_candidate.resolve())
+            if protected_targets:
+                for anc in outer_ancestors:
+                    anc_store = RunStore(anc)
+                    if anc_store.manifest_path.is_file():
+                        anc_manifest = anc_store.load_manifest()
+                        anc_pinned = anc_store.resolve_controls_pack_path(anc_manifest)
+                        if anc_pinned is not None and anc_pinned.resolve() in protected_targets:
+                            raise ValueError(
+                                f"Refusing to modify or move controls pack '{anc_pinned}' pinned by outer active run '{anc.name}'."
+                            )
+            existing_pack = self.run_dir / "controls_pack.json"
+            staged_resolved = staged_controls_pack.expanduser().resolve() if staged_controls_pack is not None else None
+            # Read exact raw bytes BEFORE any --archive-existing move so CRLF and in-place packs survive intact!
+            staged_bytes: bytes | None = None
+            if staged_resolved is not None and manifest.controls_pack_file:
+                staged_bytes = staged_resolved.read_bytes()
+                if manifest.control_pack_sha256:
+                    staged_sha = hashlib.sha256(staged_bytes).hexdigest()
+                    if staged_sha != manifest.control_pack_sha256:
+                        raise ValueError(
+                            f"Staged controls pack SHA-256 mismatch: expected {manifest.control_pack_sha256}, "
+                            f"got {staged_sha}."
+                        )
+
+            in_place_fresh_pack = (
+                staged_resolved is not None
+                and existing_pack.exists()
+                and existing_pack.resolve() == staged_resolved
+            )
             has_manifest = self.manifest_path.exists()
             has_results = self.results_path.is_file() and self.results_path.stat().st_size > 0
             has_vectors = self.vectors_dir.is_dir() and any(self.vectors_dir.rglob("*.npz"))
-            has_sidecars = any(
-                p.exists() for p in (self.report_path, self.analysis_path, self.telemetry_path)
+            other_sidecars = any(
+                p.exists()
+                for p in (self.report_path, self.analysis_path, self.telemetry_path)
             )
+            has_existing_pack = existing_pack.exists() and not (
+                in_place_fresh_pack and not has_manifest and not has_results and not has_vectors and not other_sidecars
+            )
+            has_sidecars = other_sidecars or has_existing_pack
             has_existing_state = has_results or has_vectors or has_sidecars
 
             if has_manifest and not overwrite:
@@ -467,6 +709,7 @@ class RunStore:
                     self.report_path,
                     self.analysis_path,
                     self.telemetry_path,
+                    existing_pack,
                 ):
                     if p.exists():
                         shutil.move(str(p), str(archive_dir / p.name))
@@ -509,6 +752,32 @@ class RunStore:
                         sidecar.unlink()
 
             self.vectors_dir.mkdir(parents=True, exist_ok=True)
+            if manifest.controls_pack_file:
+                pack_dest = self.resolve_controls_pack_path(manifest)
+                assert pack_dest is not None
+                if staged_bytes is not None:
+                    pack_dest.parent.mkdir(parents=True, exist_ok=True)
+                    self._atomic_write_bytes(pack_dest, staged_bytes)
+                    if manifest.control_pack_sha256:
+                        installed_sha = compute_file_sha256(pack_dest)
+                        if installed_sha != manifest.control_pack_sha256:
+                            raise ValueError(
+                                f"Installed controls pack hash mismatch at {pack_dest}: "
+                                f"expected {manifest.control_pack_sha256}, got {installed_sha}."
+                            )
+                else:
+                    # Existing-pack init (staged_controls_pack omitted): verify exact pack bytes under BOTH locks BEFORE publishing manifest!
+                    if not pack_dest.is_file():
+                        raise FileNotFoundError(
+                            f"Declared controls_pack_file not found at {pack_dest} during RunStore.init."
+                        )
+                    if manifest.control_pack_sha256:
+                        existing_sha = compute_file_sha256(pack_dest)
+                        if existing_sha != manifest.control_pack_sha256:
+                            raise ValueError(
+                                f"Existing controls pack SHA-256 mismatch at {pack_dest}: "
+                                f"expected {manifest.control_pack_sha256}, got {existing_sha}."
+                            )
             self._atomic_write_text(
                 self.manifest_path,
                 manifest.model_dump_json(indent=2) + "\n",
@@ -599,26 +868,39 @@ class RunStore:
         )
 
     def resolve_expected_control_digests(self, manifest: RunManifest) -> dict[str, str]:
-        """Resolve per-item expected control digests from explicit manifest pins or cached offline controls."""
+        """Resolve per-item expected control digests from portable control pack, explicit pins, or cached HF controls."""
         if manifest.schema_version == "1.0":
             return {}
         resolved: dict[str, str] = {}
-        try:
-            from cellscreen.assets import CellGemmaAssetManager
+        pack_cells = self.load_controls_pack_cells(manifest) if manifest.controls_pack_file else None
+        # When controls_pack_file is configured, manifest.control_pack_sha256 pins the pack file
+        # itself (already verified by load_controls_pack), NOT an individual cell's digest.
+        manifest_cell_pin = None if manifest.controls_pack_file else manifest.control_pack_sha256
 
-            am = CellGemmaAssetManager(
-                model_id=manifest.effective_asset_repo_id(),
-                revision=manifest.asset_revision,
-                local_files_only=True,
-            )
-        except Exception:  # noqa: BLE001
-            am = None
+        am = None
+        if pack_cells is None:
+            try:
+                from cellscreen.assets import CellGemmaAssetManager
+
+                am = CellGemmaAssetManager(
+                    model_id=manifest.effective_asset_repo_id(),
+                    revision=manifest.asset_revision,
+                    local_files_only=True,
+                )
+            except Exception:  # noqa: BLE001
+                am = None
 
         cell_digests: dict[int, str | None] = {}
         for spec in manifest.perturbations:
+            cidx = spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
             actual_ctrl: str | None = None
-            if am is not None:
-                cidx = spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
+            if pack_cells is not None:
+                if cidx not in pack_cells:
+                    raise KeyError(
+                        f"cell_idx={cidx} not found in portable controls pack '{manifest.controls_pack_file}'."
+                    )
+                actual_ctrl = pack_cells[cidx].compute_digest()
+            elif am is not None:
                 if cidx not in cell_digests:
                     try:
                         cell = am.load_control_cell(manifest.dataset, cidx)
@@ -629,7 +911,7 @@ class RunStore:
             ctrl_sha = validate_control_pins(
                 spec.item_id,
                 spec_control_digest=spec.control_digest,
-                manifest_control_pack_sha256=manifest.control_pack_sha256,
+                manifest_control_pack_sha256=manifest_cell_pin,
                 actual_control_digest=actual_ctrl,
             )
             if ctrl_sha is not None:
@@ -679,16 +961,14 @@ class RunStore:
             )
         return fps or None
 
-    def validate_record_vector(
+    def _resolve_record_validation_inputs(
         self,
         record: ScreenResultRecord,
         *,
         require_sha256: bool = False,
         expected_genes: list[str] | None = None,
         trusted_control_genes: list[str] | None = None,
-        tol: float = 1e-6,
-    ) -> VectorValidationResult:
-        """Validate the NPZ archive referenced by one ScreenResultRecord."""
+    ) -> tuple[Path | None, str | None, list[str] | None, VectorValidationResult | None]:
         manifest = self.load_manifest() if self.exists() else None
         is_v11 = bool(manifest is not None and manifest.schema_version != "1.0")
         try:
@@ -698,13 +978,18 @@ class RunStore:
                 require_vector_file=is_v11,
             )
         except ValueError as exc:
-            return VectorValidationResult(is_valid=False, path=self.vectors_dir, error=str(exc))
+            return None, None, None, VectorValidationResult(is_valid=False, path=self.vectors_dir, error=str(exc))
 
         if (require_sha256 or is_v11) and not record.vector_sha256:
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                error="Missing vector_sha256 on v1.1+ record",
+            return (
+                path,
+                None,
+                None,
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    error="Missing vector_sha256 on v1.1+ record",
+                ),
             )
         manifest_genes_sha = manifest.expected_genes_sha256 if manifest is not None else None
         effective_genes_sha = manifest_genes_sha or record.gene_order_sha256
@@ -713,13 +998,16 @@ class RunStore:
             and record.gene_order_sha256 is not None
             and manifest_genes_sha != record.gene_order_sha256
         ):
-            return VectorValidationResult(
-                is_valid=False,
-                path=path,
-                error="Record gene_order_sha256 conflicts with manifest expected_genes_sha256",
+            return (
+                path,
+                None,
+                None,
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    error="Record gene_order_sha256 conflicts with manifest expected_genes_sha256",
+                ),
             )
-        # Always enforce trusted control gene order from the applicable control source whenever
-        # available — NEVER drop trusted_control_genes on conflict with manifest/record digests!
         eff_trusted_genes = trusted_control_genes
         if eff_trusted_genes is None and expected_genes is None:
             asset_repo = manifest.effective_asset_repo_id() if manifest is not None else None
@@ -732,7 +1020,76 @@ class RunStore:
             )
             if offline_genes is not None:
                 eff_trusted_genes = offline_genes
+        return path, effective_genes_sha, eff_trusted_genes, None
 
+    def load_and_validate_record_vectors(
+        self,
+        record: ScreenResultRecord,
+        *,
+        require_sha256: bool = False,
+        expected_genes: list[str] | None = None,
+        trusted_control_genes: list[str] | None = None,
+        expected_sha256: str | None = None,
+        tol: float = 1e-6,
+    ) -> tuple[VectorValidationResult, dict[str, Any] | None]:
+        """Read an item's NPZ bytes ONCE, run FULL store validation on those bytes, and return decoded arrays."""
+        path, effective_genes_sha, eff_trusted_genes, early_err = self._resolve_record_validation_inputs(
+            record,
+            require_sha256=require_sha256,
+            expected_genes=expected_genes,
+            trusted_control_genes=trusted_control_genes,
+        )
+        if early_err is not None or path is None:
+            return early_err or VectorValidationResult(is_valid=False, path=self.vectors_dir, error="Invalid path"), None
+
+        if not path.is_file():
+            return VectorValidationResult(is_valid=False, path=path, error=f"Vector archive not found: {path}"), None
+        try:
+            raw_bytes = path.read_bytes()
+        except OSError as exc:
+            return VectorValidationResult(is_valid=False, path=path, error=f"Read error: {exc}"), None
+
+        if expected_sha256 is not None and record.vector_sha256 and expected_sha256 != record.vector_sha256:
+            return (
+                VectorValidationResult(
+                    is_valid=False,
+                    path=path,
+                    error=(
+                        f"Expected SHA-256 ({expected_sha256}) conflicts with "
+                        f"record vector_sha256 ({record.vector_sha256})"
+                    ),
+                ),
+                None,
+            )
+        eff_sha = expected_sha256 or record.vector_sha256
+        return validate_vector_bytes_with_arrays(
+            raw_bytes,
+            path,
+            expected_genes=expected_genes,
+            expected_genes_sha256=effective_genes_sha,
+            trusted_control_genes=eff_trusted_genes,
+            expected_sha256=eff_sha,
+            tol=tol,
+        )
+
+    def validate_record_vector(
+        self,
+        record: ScreenResultRecord,
+        *,
+        require_sha256: bool = False,
+        expected_genes: list[str] | None = None,
+        trusted_control_genes: list[str] | None = None,
+        tol: float = 1e-6,
+    ) -> VectorValidationResult:
+        """Validate the NPZ archive referenced by one ScreenResultRecord."""
+        path, effective_genes_sha, eff_trusted_genes, early_err = self._resolve_record_validation_inputs(
+            record,
+            require_sha256=require_sha256,
+            expected_genes=expected_genes,
+            trusted_control_genes=trusted_control_genes,
+        )
+        if early_err is not None or path is None:
+            return early_err or VectorValidationResult(is_valid=False, path=self.vectors_dir, error="Invalid path")
         return validate_vector_archive(
             path,
             expected_genes=expected_genes,
@@ -769,11 +1126,12 @@ class RunStore:
             exp_cond = compute_condition_digest(manifest, spec)
             if rec.condition_sha256 != exp_cond:
                 return False
+            manifest_cell_pin = None if manifest.controls_pack_file else manifest.control_pack_sha256
             exp_ctrl = (
                 expected_control_digests.get(rec.item_id)
                 if expected_control_digests is not None
                 else None
-            ) or spec.control_digest or manifest.control_pack_sha256
+            ) or spec.control_digest or manifest_cell_pin
             if exp_ctrl is not None and rec.control_sha256 != exp_ctrl:
                 return False
 
@@ -1407,6 +1765,20 @@ class RunStore:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             finally:
                 fh.close()
+
+    @staticmethod
+    def _atomic_write_bytes(path: Path, data: bytes) -> None:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     @staticmethod
     def _atomic_write_text(path: Path, content: str) -> None:

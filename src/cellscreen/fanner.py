@@ -127,6 +127,25 @@ class AsyncScreenFanner:
         return digests
 
     def _get_control_cell(self, manifest: RunManifest, cell_idx: int) -> ControlCellData:
+        if manifest.controls_pack_file:
+            # Always resolve against the pinned portable controls pack (stat-cached in RunStore)
+            # and enforce qualification on EVERY execution path (never let injected/cached cells bypass!)
+            pack_cells = self.store.load_controls_pack_cells(manifest)
+            if pack_cells is None or cell_idx not in pack_cells:
+                raise KeyError(
+                    f"cell_idx={cell_idx} not found in portable controls pack '{manifest.controls_pack_file}'."
+                )
+            cell = pack_cells[cell_idx]
+            if (
+                cell.qualification_status != "scale_validated"
+                and not manifest.allow_unvalidated_reference
+            ):
+                raise RuntimeError(
+                    f"Controls pack '{manifest.controls_pack_file}' has qualification_status="
+                    f"'{cell.qualification_status}' (not 'scale_validated'). "
+                    "Pass --allow-unvalidated-reference (or set allow_unvalidated_reference=True) for exploratory runs."
+                )
+            return cell
         if cell_idx not in self._control_cells:
             assets = self._get_assets(manifest)
             self._control_cells[cell_idx] = assets.load_control_cell(manifest.dataset, cell_idx)
@@ -236,21 +255,23 @@ class AsyncScreenFanner:
                 spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
                 for spec in manifest.perturbations
             }
-            for cidx in needed_cells:
-                self._get_control_cell(manifest, cidx)
+            resolved_cells = {cidx: self._get_control_cell(manifest, cidx) for cidx in needed_cells}
 
             expected_fps: dict[str, str] = {}
             expected_ctrl_map: dict[str, str] = {}
             control_digests: dict[int, str] = {
-                cidx: cell.compute_digest() for cidx, cell in self._control_cells.items()
+                cidx: cell.compute_digest() for cidx, cell in resolved_cells.items()
             }
+            manifest_cell_pin = (
+                None if manifest.controls_pack_file else manifest.control_pack_sha256
+            )
             for spec in manifest.perturbations:
                 cidx = spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
                 actual_ctrl = control_digests[cidx]
                 validate_control_pins(
                     spec.item_id,
                     spec_control_digest=spec.control_digest,
-                    manifest_control_pack_sha256=manifest.control_pack_sha256,
+                    manifest_control_pack_sha256=manifest_cell_pin,
                     actual_control_digest=actual_ctrl,
                 )
                 expected_ctrl_map[spec.item_id] = actual_ctrl
@@ -343,7 +364,7 @@ class AsyncScreenFanner:
             ) -> ScreenResultRecord:
                 nonlocal done_count
                 cidx = spec.cell_idx if spec.cell_idx is not None else manifest.cell_idx
-                cell = self._control_cells[cidx]
+                cell = resolved_cells[cidx]
                 eff_gen = manifest.effective_generation_for(spec)
                 eff_top_k = eff_gen.top_k if manifest.send_top_k else None
                 exec_fp = expected_fps[spec.item_id]
@@ -573,6 +594,16 @@ class AsyncScreenFanner:
                             finish_reason=finish_reason,
                             at_token_cap=at_token_cap,
                             server_model=server_model,
+                            server_backend=(
+                                str(cs_metrics["backend"])
+                                if isinstance(cs_metrics, dict) and cs_metrics.get("backend") is not None
+                                else None
+                            ),
+                            checkpoint_sha256=(
+                                str(cs_metrics["checkpoint_sha256"])
+                                if isinstance(cs_metrics, dict) and cs_metrics.get("checkpoint_sha256") is not None
+                                else None
+                            ),
                             effective_seed=eff_gen.seed,
                             effective_max_tokens=eff_gen.max_new_tokens,
                             effective_temperature=eff_gen.temperature,

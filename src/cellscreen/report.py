@@ -147,6 +147,7 @@ def _load_item_vector_bundle(
     store: RunStore | None,
     *,
     require_sha256: bool,
+    pack_cells: dict[int, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Safely load validated NPZ vectors for one item on the Python side.
 
@@ -163,6 +164,18 @@ def _load_item_vector_bundle(
     ctrl = vecs["ctrl_expr"].astype(np.float32)
     base = vecs["baseline"].astype(np.float32)
     pred = vecs["predicted_expr"].astype(np.float32)
+    measured_mask: np.ndarray | None = None
+    if pack_cells is not None:
+        if rec.cell_idx not in pack_cells:
+            return None, f"cell_idx={rec.cell_idx} missing from controls pack"
+        ctrl_cell = pack_cells[rec.cell_idx]
+        if ctrl_cell.measured_mask is not None:
+            m_set = {
+                g.upper()
+                for g, keep in zip(ctrl_cell.genes, ctrl_cell.measured_mask, strict=True)
+                if bool(keep)
+            }
+            measured_mask = np.asarray([g.upper() in m_set for g in genes], dtype=np.bool_)
     return (
         {
             "genes": genes,
@@ -173,6 +186,7 @@ def _load_item_vector_bundle(
             "p_minus_c": (pred - ctrl).astype(np.float32),
             "p_minus_b": (pred - base).astype(np.float32),
             "b_minus_c": (base - ctrl).astype(np.float32),
+            "measured_mask": measured_mask,
             "sha256": val.sha256,
         },
         None,
@@ -341,6 +355,13 @@ def _build_report_payload(
         analysis.get("items", {}) if isinstance(analysis, dict) else {}
     )
 
+    # Load verified control pack masks once when configured so heatmap agrees with analyze_run!
+    pack_cells = (
+        store.load_controls_pack_cells(manifest)
+        if (store is not None and manifest.controls_pack_file)
+        else None
+    )
+
     # Load Python-side NPZ vectors & apply the unified validity gate when store is present
     ok_records: list[ScreenResultRecord] = []
     vector_bundles: dict[str, dict[str, Any] | None] = {}
@@ -352,7 +373,9 @@ def _build_report_payload(
     item_parse_state: dict[str, str] = {}
 
     for rec in raw_ok_records:
-        bundle, val_err = _load_item_vector_bundle(rec, store, require_sha256=require_sha)
+        bundle, val_err = _load_item_vector_bundle(
+            rec, store, require_sha256=require_sha, pack_cells=pack_cells
+        )
         if store is not None and bundle is None:
             invalid_vector_errors.append(
                 {
@@ -374,9 +397,10 @@ def _build_report_payload(
 
         if bundle is not None:
             g2i = bundle["gene_to_idx"]
-            max_inc = (
-                float(np.max(np.abs(bundle["p_minus_b"]))) if bundle["p_minus_b"].size else 0.0
-            )
+            pb_arr = bundle["p_minus_b"]
+            m_mask = bundle.get("measured_mask")
+            pb_eff = pb_arr[m_mask] if m_mask is not None else pb_arr
+            max_inc = float(np.max(np.abs(pb_eff))) if pb_eff.size else 0.0
         else:
             g2i = {g: i for i, g in enumerate(sorted(summary_genes | parsed_genes))}
             if rec.max_abs_model_increment is not None:
@@ -447,7 +471,11 @@ def _build_report_payload(
             for rec in ok_records:
                 bundle = vector_bundles[rec.item_id]
                 assert bundle is not None
-                np.maximum(common_max_vec, np.abs(bundle["p_minus_b"]), out=common_max_vec)
+                abs_pb = np.abs(bundle["p_minus_b"])
+                m_mask = bundle.get("measured_mask")
+                if m_mask is not None:
+                    abs_pb = np.where(m_mask, abs_pb, np.float32(0.0))
+                np.maximum(common_max_vec, abs_pb, out=common_max_vec)
             nz_idx = np.flatnonzero(common_max_vec > 0.0)
             for gi in nz_idx.tolist():
                 gene_inc_scores[common_genes[gi]] = float(common_max_vec[gi])
@@ -456,7 +484,12 @@ def _build_report_payload(
                 bundle = vector_bundles[rec.item_id]
                 if bundle is not None:
                     p_b = bundle["p_minus_b"]
-                    nz_idx = np.flatnonzero(p_b != 0.0)
+                    m_mask = bundle.get("measured_mask")
+                    nz_idx = (
+                        np.flatnonzero((p_b != 0.0) & m_mask)
+                        if m_mask is not None
+                        else np.flatnonzero(p_b != 0.0)
+                    )
                     genes_list = bundle["genes"]
                     for gi in nz_idx.tolist():
                         g = genes_list[gi]
@@ -498,7 +531,9 @@ def _build_report_payload(
             rank_info = lookup.get(g)
             if bundle is not None:
                 idx = bundle["gene_to_idx"].get(g)
-                if idx is None:
+                m_mask = bundle.get("measured_mask")
+                is_unmeasured = idx is None or (m_mask is not None and not bool(m_mask[idx]))
+                if is_unmeasured:
                     row_cells.append(
                         {
                             "gene": g,

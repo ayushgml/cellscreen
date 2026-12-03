@@ -16,7 +16,7 @@ from cellscreen.constants import DATASET_REGISTRY, DEFAULT_HF_MODEL_ID
 
 @dataclass(frozen=True)
 class ControlCellData:
-    """Baseline control expression, mean-shift prediction, and cell-line provenance."""
+    """Baseline control expression, mean-shift prediction, and cell-line/preparation provenance."""
 
     dataset: str
     cell_idx: int
@@ -28,9 +28,15 @@ class ControlCellData:
     cell_line: str | None = None
     cell_line_id: str | None = None
     expression_scale: str | None = None
+    measured_mask: np.ndarray | None = None
+    cell_id: str | None = None
+    control_type: str | None = None
+    source_evidence: str | None = None
+    bio_prep_id: str | None = None
+    qualification_status: str | None = None
 
     def compute_digest(self) -> str:
-        """Deterministic SHA-256 digest over ordered genes, ctrl_expr, and mean_delta."""
+        """Deterministic SHA-256 digest over ordered genes, ctrl_expr, mean_delta (+ measured_mask if custom)."""
         h = hashlib.sha256()
         h.update(self.dataset.strip().lower().encode("utf-8"))
         h.update(b"\x00")
@@ -39,6 +45,9 @@ class ControlCellData:
         h.update(np.ascontiguousarray(self.ctrl_expr, dtype="<f4").tobytes())
         h.update(b"\x00")
         h.update(np.ascontiguousarray(self.mean_delta, dtype="<f4").tobytes())
+        if self.measured_mask is not None:
+            h.update(b"\x00mask:")
+            h.update(np.ascontiguousarray(self.measured_mask, dtype=np.bool_).tobytes())
         return h.hexdigest()
 
 

@@ -357,6 +357,8 @@ def create_app(engine: InferenceEngine) -> FastAPI:
                     "total_tokens": gen.prompt_tokens + gen.completion_tokens,
                 },
                 "cellscreen_metrics": {
+                    "backend": engine.backend,
+                    "checkpoint_path": getattr(engine, "model_path", None),
                     "latency_ms": round(elapsed * 1000.0, 2),
                     "lock_wait_ms": round(lock_wait_s * 1000.0, 2),
                     "service_ms": round(service_s * 1000.0, 2),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -309,7 +310,7 @@ def compute_condition_digest(manifest: RunManifest, spec: PerturbationSpec) -> s
         )
     )
     comps = [c.model_dump(exclude_none=True) for c in spec.as_components()]
-    payload = {
+    payload: dict[str, Any] = {
         "dataset": manifest.dataset,
         "cell_idx": eff_cell_idx,
         "control_digest": spec.control_digest or manifest.control_pack_sha256,
@@ -318,6 +319,17 @@ def compute_condition_digest(manifest: RunManifest, spec: PerturbationSpec) -> s
         "seed": eff_seed,
         "replicate_tag": spec.replicate_tag,
     }
+    raw_exp = (spec.metadata or {}).get("exposure_hours")
+    if raw_exp is not None:
+        if isinstance(raw_exp, bool):
+            raise ValueError("metadata.exposure_hours must be a finite non-negative number, not bool.")
+        try:
+            exp_val = float(raw_exp)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"metadata.exposure_hours must be a finite non-negative number, got {raw_exp!r}.") from exc
+        if not math.isfinite(exp_val) or exp_val < 0.0:
+            raise ValueError(f"metadata.exposure_hours must be finite and >= 0, got {exp_val!r}.")
+        payload["exposure_hours"] = exp_val
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -350,6 +362,14 @@ class RunManifest(BaseModel):
     crispr_direction_mode: CrisprDirectionMode | None = None
     expected_genes_sha256: str | None = None
     control_pack_sha256: str | None = None
+    controls_pack_file: str | None = Field(
+        default=None,
+        description="Run-relative path to portable custom controls pack (e.g. 'controls_pack.json').",
+    )
+    control_qualification_status: Literal[
+        "scale_validated", "reference_unavailable", "builtin_hf"
+    ] | None = None
+    allow_unvalidated_reference: bool = False
     perturbations: list[PerturbationSpec] = Field(default_factory=list)
     created_at: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat()
@@ -377,6 +397,10 @@ class RunManifest(BaseModel):
 
     @model_validator(mode="after")
     def _finalize_ids_and_validate_unique(self) -> RunManifest:
+        if self.controls_pack_file and not self.control_pack_sha256:
+            raise ValueError(
+                "Manifest declaring controls_pack_file must also pin control_pack_sha256."
+            )
         seen: set[str] = set()
         dups: list[str] = []
         finalized: list[PerturbationSpec] = []
@@ -550,6 +574,8 @@ class ScreenResultRecord(BaseModel):
     finish_reason: str | None = None
     at_token_cap: bool | None = None
     server_model: str | None = None
+    server_backend: str | None = None
+    checkpoint_sha256: str | None = None
     effective_seed: int | None = None
     effective_max_tokens: int | None = None
     effective_temperature: float | None = None
