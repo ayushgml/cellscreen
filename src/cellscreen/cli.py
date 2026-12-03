@@ -910,3 +910,348 @@ def export_h5ad_cmd(
         allow_mixed_provenance=allow_mixed_provenance,
     )
     console.print(f"[green]Exported AnnData .h5ad:[/green] {out_path}")
+
+
+@app.command("triage")
+def triage_cmd(
+    short_run_dir: Path = typer.Argument(..., help="Short-cap triage run directory"),
+    full_run: Path | None = typer.Option(
+        None, "--full-run", exists=True, help="Full-cap (8192) reference run for Endpoint 5 calibration"
+    ),
+    measured_json: Path | None = typer.Option(
+        None,
+        "--measured-json",
+        exists=True,
+        readable=True,
+        help="JSON mapping item_id -> measured program shift (required with --full-run)",
+    ),
+    top_k: int = typer.Option(10, "--top-k", help="Stage-1 shortlist size (Endpoint 5 default: 10)"),
+    short_cap: int = typer.Option(2048, "--short-cap", help="Candidate short token cap (default: 2048)"),
+    full_cap: int = typer.Option(8192, "--full-cap", help="Validated full token cap (default: 8192)"),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Output shortlist.json path"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
+) -> None:
+    """Export Stage-1 shortlist.json or run Section 4A Endpoint 5 stratified short-cap calibration."""
+    from cellscreen.triage import build_stage1_shortlist, calibrate_triage_runs
+
+    if full_run is not None:
+        if measured_json is None:
+            raise typer.BadParameter("--measured-json is required when --full-run is provided.")
+        measured_raw = json.loads(measured_json.read_text(encoding="utf-8"))
+        if not isinstance(measured_raw, dict):
+            raise typer.BadParameter("--measured-json must contain a JSON object {item_id: float}.")
+        result = calibrate_triage_runs(
+            short_run_dir,
+            full_run,
+            measured_raw,
+            short_cap=short_cap,
+            full_cap=full_cap,
+            stage1_top_k=top_k,
+            output_path=output,
+        )
+        if as_json:
+            typer.echo(json.dumps(result, indent=2))
+        else:
+            badge = (
+                "[green]PASS (fast_max_tokens_promoted=True)[/green]"
+                if result["promotion_eligible"]
+                else f"[yellow]{result['status'].upper()} (fast_max_tokens_promoted=False)[/yellow]"
+            )
+            console.print(f"[bold]Triage Calibration:[/bold] {badge}")
+            for sname, sdata in result["strata"].items():
+                console.print(
+                    f"  - {sname}: status={sdata['status']} n={sdata['n']} "
+                    f"ratio={sdata['two_pass_token_ratio']} rho={sdata['spearman_2048_vs_8192']} "
+                    f"recall={sdata['top10_hit_recall']} rej_hit={sdata['rejected_hit_fraction']}"
+                )
+            console.print(f"[green]Wrote shortlist:[/green] {result['shortlist_path']}")
+        if not result["promotion_eligible"]:
+            raise typer.Exit(code=1)
+        return
+
+    result = build_stage1_shortlist(
+        short_run_dir,
+        top_k=top_k,
+        expected_short_cap=short_cap,
+        output_path=output,
+    )
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+    else:
+        console.print(
+            f"[green]Wrote uncalibrated Stage-1 shortlist ({len(result['shortlist'])} items):[/green] "
+            f"{result['shortlist_path']}"
+        )
+
+
+@app.command("expand-panel")
+def expand_panel_cmd(
+    run_dir: Path = typer.Argument(..., help="Base run directory containing manifest.json"),
+    output_run_dir: Path = typer.Option(..., "--out", "-o", help="Destination expanded run directory"),
+    cell_indices: str | None = typer.Option(
+        None, "--cell-indices", help="Comma-separated control cell indices (e.g. 0,1,2)"
+    ),
+    seeds: str | None = typer.Option(
+        None, "--seeds", help="Comma-separated sampling seeds (e.g. 0,1,2,3,4)"
+    ),
+    temperature: float | None = typer.Option(
+        None, "--temperature", help="Optional per-item temperature override (e.g. 0.7 or 0.0)"
+    ),
+    preflight: bool = typer.Option(
+        False, "--preflight", help="Run WS-4 tokenizer preflight immediately on the expanded run"
+    ),
+    max_model_len: int | None = typer.Option(
+        None, "--max-model-len", help="Optional context limit for --preflight"
+    ),
+    overwrite: bool = typer.Option(False, "--overwrite"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Expand a manifest across control cell indices and/or sampling seeds (WS-5)."""
+    from cellscreen.panels import expand_panel_manifest
+    from cellscreen.preflight import run_preflight
+
+    base_store = RunStore(run_dir)
+    base_manifest = base_store.load_manifest()
+    parsed_cells = (
+        [int(x.strip()) for x in cell_indices.split(",") if x.strip()]
+        if cell_indices is not None
+        else None
+    )
+    parsed_seeds = (
+        [int(x.strip()) for x in seeds.split(",") if x.strip()]
+        if seeds is not None
+        else None
+    )
+    cell_meta: dict[int, dict[str, object]] = {}
+    src_pack: Path | None = None
+    if base_manifest.controls_pack_file:
+        src_pack = (base_store.run_dir / base_manifest.controls_pack_file).resolve()
+        pack_cells = base_store.load_controls_pack_cells(base_manifest)
+        for cidx, cc in pack_cells.items():
+            cell_meta[cidx] = {
+                "cell_line": cc.cell_line,
+                "cell_line_id": cc.cell_line_id,
+                "bio_prep_id": cc.bio_prep_id,
+                "cell_id": cc.cell_id,
+                "control_digest": cc.compute_digest(),
+            }
+
+    out_dir = output_run_dir.expanduser().resolve()
+    expanded, summary = expand_panel_manifest(
+        base_manifest,
+        cell_indices=parsed_cells,
+        seeds=parsed_seeds,
+        cell_metadata=cell_meta,
+        temperature=temperature,
+        run_id=out_dir.name,
+    )
+    out_store = RunStore(out_dir)
+    # Pass source controls pack through RunStore.init staged_controls_pack so locking & overwrite rules apply
+    out_store.init(
+        expanded,
+        overwrite=overwrite,
+        staged_controls_pack=src_pack,
+    )
+    summary["output_run_dir"] = str(out_dir)
+    if preflight:
+        pf = run_preflight(out_dir, max_model_len=max_model_len, probe_server=False)
+        summary["preflight"] = pf.to_dict()
+        if not pf.passed:
+            if as_json:
+                typer.echo(json.dumps(summary, indent=2))
+            else:
+                console.print(f"[red]Preflight failed on expanded panel {out_dir}[/red]")
+            raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(summary, indent=2))
+    else:
+        console.print(
+            f"[green]Expanded panel run:[/green] {out_dir} "
+            f"({summary['total_expanded_items']} items, unit_type={summary['panel_unit_type']})"
+        )
+        if summary.get("technical_vs_biological_warning"):
+            console.print(f"[yellow]Note:[/yellow] {summary['technical_vs_biological_warning']}")
+
+
+@app.command("stability")
+def stability_cmd(
+    run_dirs: list[Path] = typer.Argument(..., help="One or more seeded run directories"),
+    k: int = typer.Option(5, "--k", help="Required seeds per condition (Endpoint 3 default: 5)"),
+    min_conditions: int = typer.Option(
+        10, "--min-conditions", help="Minimum valid conditions per frozen config (default: 10)"
+    ),
+    backend: str | None = typer.Option(
+        None, "--backend", help="Verified backend provenance override for external servers (e.g. vllm)"
+    ),
+    checkpoint_sha256: str | None = typer.Option(
+        None, "--checkpoint-sha256", help="Verified 64-hex checkpoint SHA-256 for external vLLM runs"
+    ),
+    exploratory: bool = typer.Option(
+        False, "--exploratory", help="Exit 0 on metric pass even when promotion_eligible=False"
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Evaluate Section 4A Endpoint 3 sampling stability per frozen (backend, checkpoint, control)."""
+    from cellscreen.panels import evaluate_run_sampling_stability
+
+    report = evaluate_run_sampling_stability(
+        run_dirs,
+        required_k=k,
+        min_valid_conditions=min_conditions,
+        backend_override=backend,
+        checkpoint_sha256_override=checkpoint_sha256,
+    )
+    if as_json:
+        typer.echo(json.dumps(report, indent=2))
+    else:
+        console.print(
+            f"[bold]Sampling Stability ({report['n_frozen_configurations']} frozen config(s)):[/bold] "
+            f"status={report['status']} stability_high={report['all_configurations_stability_high']}"
+        )
+        for cfg in report["configurations"]:
+            fc = cfg["frozen_configuration"]
+            t07 = cfg["temperature_0_7"]
+            console.print(
+                f"  - {fc['backend']} / {fc['checkpoint_sha256'][:12]} / {fc['control_cell_id']}: "
+                f"status={cfg['status']} valid={t07['n_valid_conditions']} "
+                f"med={t07['across_condition_median']} iqr={t07['across_condition_iqr']} "
+                f"ci95={t07['bootstrap_ci_95']} stability_high={cfg['stability_high']}"
+            )
+    ok_exit = bool(report["all_configurations_stability_high"]) or (
+        exploratory and bool(report["overall_metric_passed"])
+    )
+    if not ok_exit:
+        raise typer.Exit(code=1)
+
+
+@app.command("epistasis")
+def epistasis_cmd(
+    run_dir: Path = typer.Argument(..., help="Run directory containing matched single & combinatorial arms"),
+    top_k: int = typer.Option(20, "--top-k", help="Top interaction genes to include per combination"),
+    eval_truth: Path | None = typer.Option(
+        None,
+        "--eval-truth",
+        exists=True,
+        readable=True,
+        help="Optional measured arms JSON for Section 4A Endpoint 4 Norman evaluation",
+    ),
+    split_manifest: Path | None = typer.Option(
+        None,
+        "--split-manifest",
+        exists=True,
+        readable=True,
+        help="Optional frozen NormanSplitManifest JSON required for Endpoint 4 promotion",
+    ),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Optional epistasis.json output path"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compute signed prior-corrected transcriptional epistasis or evaluate Endpoint 4 Norman split."""
+    from cellscreen.epistasis import (
+        NormanSplitManifest,
+        analyze_run_epistasis,
+        evaluate_run_norman_epistasis,
+        write_epistasis_json,
+    )
+
+    if eval_truth is not None:
+        raw_truth = json.loads(eval_truth.read_text(encoding="utf-8"))
+        measured_map = {
+            tuple(k.split("+")): v for k, v in raw_truth.items() if isinstance(k, str) and "+" in k
+        }
+        sm_obj: NormanSplitManifest | None = None
+        if split_manifest is not None:
+            raw_sm = json.loads(split_manifest.read_text(encoding="utf-8"))
+            raw_pv = raw_sm.get("provenance_verified", False)
+            if not isinstance(raw_pv, bool):
+                raise typer.BadParameter(
+                    f"split_manifest.provenance_verified must be a JSON boolean, got {type(raw_pv).__name__}."
+                )
+            sm_obj = NormanSplitManifest(
+                unique_singles=tuple(raw_sm["unique_singles"]),
+                expected_combos=tuple((p[0], p[1]) for p in raw_sm["expected_combos"]),
+                manifest_sha256=str(raw_sm["manifest_sha256"]),
+                source_accession=str(raw_sm.get("source_accession", "Norman2019")),
+                heldout_fraction=float(raw_sm.get("heldout_fraction", 0.25)),
+                split_seed=int(raw_sm.get("split_seed", 42)),
+                provenance_verified=raw_pv,
+            )
+        report = evaluate_run_norman_epistasis(run_dir, measured_map, split_manifest=sm_obj)
+    else:
+        report = analyze_run_epistasis(run_dir, top_k=top_k)
+
+    if output is not None:
+        write_epistasis_json(report, output)
+    if as_json:
+        typer.echo(json.dumps(report, indent=2))
+    elif eval_truth is not None:
+        console.print(
+            f"[bold]Epistasis Endpoint 4 ({report['run_id']}):[/bold] "
+            f"status={report['status']} disposition={report['disposition']}"
+        )
+    else:
+        console.print(
+            f"[bold]Epistasis ({report['run_id']}):[/bold] "
+            f"{report['n_matched_combinations']} matched, {report['n_unmatched_combinations']} unmatched"
+        )
+        for inter in report["interactions"]:
+            console.print(
+                f"  - {inter['label']}: max|Delta_corr|={inter['max_abs_delta_corrected']:.4f}, "
+                f"L2(Delta_corr)={inter['l2_delta_corrected']:.4f}, "
+                f"any_arm_at_cap={inter['any_arm_at_token_cap']}"
+            )
+
+
+@app.command("plate")
+def plate_cmd(
+    run_dir: Path = typer.Argument(..., help="Run directory with validated vectors/*.npz"),
+    plate_format: str = typer.Option("96-well", "--format", "-f", help="Plate format: 96-well or 24-well"),
+    stability_json: Path | None = typer.Option(
+        None,
+        "--stability-json",
+        exists=True,
+        readable=True,
+        help="Optional stability JSON output to enable (0.5, 0.2, 0.3) frozen weights",
+    ),
+    n_candidates: int | None = typer.Option(None, "--n-candidates", help="Override candidate count"),
+    replicates: int | None = typer.Option(None, "--replicates", help="Technical well replicates per candidate"),
+    vehicle_wells: int | None = typer.Option(None, "--vehicle-wells", help="Reserved DMSO vehicle wells"),
+    pos_ctrl_wells: int | None = typer.Option(None, "--pos-ctrl-wells", help="Reserved positive control wells"),
+    seed: int = typer.Option(42, "--seed", help="Randomization seed for batch blocks"),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", "-o", help="Directory for plate_plan.json & plate_map.csv (default: run_dir)"
+    ),
+    no_refresh_report: bool = typer.Option(
+        False, "--no-refresh-report", help="Do not auto-refresh existing report.html dossier"
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Build a CPU mechanism-diverse 96-well or 24-well plate layout (plate_plan.json + plate_map.csv)."""
+    from cellscreen.plate import select_plate_for_run
+
+    if plate_format not in ("96-well", "24-well"):
+        raise typer.BadParameter("--format must be '96-well' or '24-well'.")
+    plan, json_path, csv_path = select_plate_for_run(
+        run_dir,
+        plate_format=plate_format,  # type: ignore[arg-type]
+        stability_json_path=stability_json,
+        n_candidates=n_candidates,
+        replicates=replicates,
+        vehicle_wells=vehicle_wells,
+        positive_control_wells=pos_ctrl_wells,
+        seed=seed,
+        output_dir=output_dir,
+        refresh_report=not no_refresh_report,
+    )
+    if as_json:
+        typer.echo(json.dumps(plan, indent=2))
+    else:
+        g = plan["geometry"]
+        console.print(
+            f"[green]Plate plan ready ({plan['plate_format']}):[/green] "
+            f"{g['selected_candidates']} candidates x {g['replicates_per_candidate']} reps, "
+            f"{g['vehicle_control_wells']} vehicle + {g['positive_control_wells']} pos ctrl, "
+            f"{g['perimeter_pbs_wells']} perimeter PBS"
+        )
+        console.print(f"  JSON: {json_path}")
+        console.print(f"  CSV:  {csv_path}")

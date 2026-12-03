@@ -515,6 +515,22 @@ def _build_report_payload(
                 )[:max_heatmap_genes]
             ]
 
+    # Determine whether rows span multiple contexts or explicit seeds for WS-5 row disambiguation
+    context_tuples = {
+        (rec.cell_idx, rec.cell_line, rec.effective_seed) for rec in ok_records
+    }
+    show_context_in_label = len(context_tuples) > 1 or any(
+        rec.effective_seed is not None for rec in ok_records
+    )
+
+    def _format_context_tag(r: ScreenResultRecord) -> str:
+        parts = [f"cell #{r.cell_idx}"]
+        if r.cell_line:
+            parts.append(r.cell_line)
+        if r.effective_seed is not None:
+            parts.append(f"seed={r.effective_seed}")
+        return ", ".join(parts)
+
     # Build full NPZ-backed heatmap matrix with exact float32 contrasts & explicit missingness states
     heatmap_matrix: list[dict[str, Any]] = []
     max_abs_by_contrast = {"p_minus_b": 0.25, "p_minus_c": 0.25, "b_minus_c": 0.25}
@@ -644,10 +660,17 @@ def _build_report_payload(
                         }
                     )
 
+        ctx_tag = _format_context_tag(rec)
+        disp_lbl = f"{rec.label} ({ctx_tag})" if show_context_in_label else rec.label
         heatmap_matrix.append(
             {
                 "item_id": rec.item_id,
                 "label": rec.label,
+                "display_label": disp_lbl,
+                "context_tag": ctx_tag,
+                "cell_idx": rec.cell_idx,
+                "cell_line": rec.cell_line,
+                "effective_seed": rec.effective_seed,
                 "modality": rec.modality,
                 "parse_state": item_parse_state[rec.item_id],
                 "cells": row_cells,
@@ -830,10 +853,14 @@ def _build_report_payload(
             )
 
         p_state = item_parse_state[rec.item_id]
+        ctx_tag = _format_context_tag(rec)
+        disp_lbl = f"{rec.label} ({ctx_tag})" if show_context_in_label else rec.label
         items_payload.append(
             {
                 "item_id": rec.item_id,
                 "label": rec.label,
+                "display_label": disp_lbl,
+                "context_tag": ctx_tag,
                 "modality": rec.modality,
                 "cell_idx": rec.cell_idx,
                 "cell_line": rec.cell_line,
@@ -1057,13 +1084,14 @@ def _render_table_rows_html(items: list[dict[str, Any]]) -> str:
         l2_pb_val = item["l2_p_minus_b"]
         l2_pb_txt = f"{l2_pb_val:.3f}" if l2_pb_val is not None else "N/A"
         l2_pb_sort = l2_pb_val if l2_pb_val is not None else -1
+        disp_lbl = item.get("display_label") or item["label"]
         parts.append(
             f'<tr class="cand-row{selected_cls}" data-item-id="{html.escape(item["item_id"])}" '
             f'data-modality="{html.escape(item["modality"])}" '
-            f'data-search="{html.escape((item["label"] + " " + top_u + " " + top_d + " " + item["modality"]).lower())}">'
+            f'data-search="{html.escape((disp_lbl + " " + top_u + " " + top_d + " " + item["modality"]).lower())}">'
             f'<th scope="row">'
             f'<button type="button" class="row-select-btn" data-select-id="{html.escape(item["item_id"])}">'
-            f'{html.escape(item["label"])}</button>{state_badge}</th>'
+            f'{html.escape(disp_lbl)}</button>{state_badge}</th>'
             f'<td><span class="badge badge-{html.escape(item["modality"])}">{html.escape(item["modality"].replace("_", " "))}</span></td>'
             f'<td class="num up-text" data-value="{item["n_up"]}">+{item["n_up"]}</td>'
             f'<td class="num down-text" data-value="{item["n_down"]}">−{item["n_down"]}</td>'
@@ -1078,6 +1106,120 @@ def _render_table_rows_html(items: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _render_plate_dossier_html(
+    plate_plan: dict[str, Any] | None,
+    *,
+    plate_plan_warning: str | None = None,
+) -> str:
+    """Render a compact, XSS-escaped Wet-Lab Decision Dossier panel from validated plate_plan.json."""
+    if plate_plan_warning is not None:
+        return f"""
+      <section class="panel error-panel" aria-labelledby="dossier-heading">
+        <div class="panel-head">
+          <h2 id="dossier-heading">Wet-Lab Decision Dossier (Unavailable / Stale)</h2>
+          <span class="mono-note">Regenerate with <code>cellscreen plate &lt;run_dir&gt;</code></span>
+        </div>
+        <p class="mono-note" style="margin:0">{html.escape(plate_plan_warning)}</p>
+      </section>
+"""
+    if not isinstance(plate_plan, dict):
+        return ""
+    geom = plate_plan.get("geometry") if isinstance(plate_plan.get("geometry"), dict) else {}
+    weights = (
+        plate_plan.get("selection_weights")
+        if isinstance(plate_plan.get("selection_weights"), dict)
+        else {}
+    )
+    selected = (
+        plate_plan.get("selected_candidates")
+        if isinstance(plate_plan.get("selected_candidates"), list)
+        else []
+    )
+    checklist = (
+        plate_plan.get("orthogonal_confirmation_plan")
+        if isinstance(plate_plan.get("orthogonal_confirmation_plan"), list)
+        else []
+    )
+
+    fmt = html.escape(str(plate_plan.get("plate_format") or "unknown"))
+    n_sel = _safe_int(geom.get("selected_candidates"), len(selected))
+    n_rep = _safe_int(geom.get("replicates_per_candidate"), 0)
+    n_veh = _safe_int(geom.get("vehicle_control_wells"), 0)
+    n_pos = _safe_int(geom.get("positive_control_wells"), 0)
+    n_perim = _safe_int(geom.get("perimeter_pbs_wells"), 0)
+    fb_note = " (missing-stability fallback)" if weights.get("stability_fallback_used") else ""
+    w_str = (
+        f"score={weights.get('score')}, stability={weights.get('stability')}, "
+        f"diversity={weights.get('diversity')}{fb_note}"
+    )
+    unit_note = html.escape(str(plate_plan.get("experimental_unit_note") or ""))
+
+    rows_parts: list[str] = []
+    for cand in selected[:25]:
+        if not isinstance(cand, dict):
+            continue
+        rk = html.escape(str(cand.get("selection_rank", "")))
+        lbl = html.escape(str(cand.get("label") or cand.get("item_id") or ""))
+        sc = cand.get("score")
+        sc_txt = (
+            f"{float(sc):.4f}"
+            if isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc))
+            else "N/A"
+        )
+        dg = cand.get("diversity_gain")
+        dg_txt = (
+            f"{float(dg):.3f}"
+            if isinstance(dg, (int, float)) and not isinstance(dg, bool) and math.isfinite(float(dg))
+            else "N/A"
+        )
+        zf = "yes" if cand.get("zero_residual") else "no"
+        rows_parts.append(
+            f'<tr><td class="num">{rk}</td><td>{lbl}</td>'
+            f'<td class="num">{sc_txt}</td><td class="num">{dg_txt}</td>'
+            f'<td class="num">{zf}</td></tr>'
+        )
+    table_body = "\n".join(rows_parts) or '<tr><td colspan="5" class="empty-cell">No candidates selected.</td></tr>'
+    check_items = "\n".join(f"<li>{html.escape(str(item))}</li>" for item in checklist)
+    return f"""
+      <section class="panel" aria-labelledby="dossier-heading">
+        <div class="panel-head">
+          <h2 id="dossier-heading">Wet-Lab Decision Dossier ({fmt})</h2>
+          <span class="mono-note">Weights: {html.escape(w_str)}</span>
+        </div>
+        <div class="meta-strip" style="margin-bottom:10px">
+          <span>Selected: <strong>{n_sel} × {n_rep} technical well reps</strong></span>
+          <span>Controls: <strong>{n_veh} vehicle + {n_pos} positive</strong> (block-randomized)</span>
+          <span>Perimeter PBS: <strong>{n_perim} wells</strong></span>
+        </div>
+        <p class="mono-note" style="margin:0 0 10px 0">{unit_note}</p>
+        <div class="table-wrapper" style="max-height:280px">
+          <table class="screen-table">
+            <thead>
+              <tr>
+                <th scope="col">Rank</th>
+                <th scope="col">Candidate</th>
+                <th scope="col">Program Score</th>
+                <th scope="col">Diversity Gain</th>
+                <th scope="col">Zero Residual</th>
+              </tr>
+            </thead>
+            <tbody>{table_body}</tbody>
+          </table>
+        </div>
+        <ul class="error-list" style="margin-top:10px">{check_items}</ul>
+      </section>
+"""
+
+
 def render_report_html(
     manifest: RunManifest,
     records: list[ScreenResultRecord],
@@ -1085,6 +1227,8 @@ def render_report_html(
     store: RunStore | None = None,
     analysis: dict[str, Any] | None = None,
     expected_fingerprints: dict[str, str] | None = None,
+    plate_plan: dict[str, Any] | None = None,
+    plate_plan_warning: str | None = None,
 ) -> str:
     """Render the complete standalone interactive HTML report string."""
     payload = _build_report_payload(
@@ -1130,8 +1274,11 @@ def render_report_html(
         for m in modalities
     )
     item_options = "\n".join(
-        f'<option value="{html.escape(i["item_id"])}">{html.escape(i["label"])}</option>'
+        f'<option value="{html.escape(i["item_id"])}">{html.escape(i.get("display_label") or i["label"])}</option>'
         for i in payload["items"]
+    )
+    dossier_section = _render_plate_dossier_html(
+        plate_plan, plate_plan_warning=plate_plan_warning
     )
 
     error_section = ""
@@ -1920,6 +2067,8 @@ def render_report_html(
       </div>
     </section>
 
+    {dossier_section}
+
     {error_section}
 
     <footer class="footer">
@@ -2368,7 +2517,10 @@ def render_report_html(
 
       const rowsSvg = hm.rows.map((row, ri) => {{
         const y = topPad + ri * cellH;
-        const lbl = row.label.length > 24 ? row.label.slice(0, 23) + "…" : row.label;
+        const hasCtxSuffix = row.display_label && row.display_label !== row.label && row.context_tag;
+        const baseShort = row.label.length > 18 ? row.label.slice(0, 17) + "…" : row.label;
+        const lbl = hasCtxSuffix ? `${{baseShort}} (${{row.context_tag}})` : (row.label.length > 26 ? row.label.slice(0, 25) + "…" : row.label);
+        const fullTitle = row.display_label || row.label;
         const cells = row.cells.map((c, ci) => {{
           const x = labelW + ci * cellW;
           const val = c[activeContrast];
@@ -2401,7 +2553,7 @@ def render_report_html(
           }}
           return `<rect class="hm-cell" data-ri="${{ri}}" data-ci="${{ci}}" x="${{x + 1}}" y="${{y + 1}}" width="${{cellW - 2}}" height="${{cellH - 2}}" rx="3" fill="${{fill}}" fill-opacity="${{opacity}}" stroke="${{stroke}}" ${{dash}} style="cursor:pointer" />`;
         }}).join("");
-        return `<g class="hm-row" data-item-id="${{esc(row.item_id)}}"><text x="${{labelW - 10}}" y="${{y + cellH / 2 + 4}}" text-anchor="end" fill="var(--ink)" font-size="11.5" style="cursor:pointer">${{esc(lbl)}}</text>${{cells}}</g>`;
+        return `<g class="hm-row" data-item-id="${{esc(row.item_id)}}"><text x="${{labelW - 10}}" y="${{y + cellH / 2 + 4}}" text-anchor="end" fill="var(--ink)" font-size="11.5" aria-label="${{esc(fullTitle)}}" style="cursor:pointer"><title>${{esc(fullTitle)}}</title>${{esc(lbl)}}</text>${{cells}}</g>`;
       }}).join("");
 
       box.innerHTML = `<svg class="chart-svg" style="min-width:${{W}}px" viewBox="0 0 ${{W}} ${{H}}" role="img" aria-label="Perturbation by gene comparison heatmap">${{colHeaders}}${{rowsSvg}}</svg>`;
@@ -2419,7 +2571,8 @@ def render_report_html(
           }}
           showTip(
             ev,
-            `<strong>${{esc(row.label)}}</strong><br>` +
+            `<strong>${{esc(row.display_label || row.label)}}</strong><br>` +
+            `Context: <code>${{esc(row.context_tag || "")}}</code><br>` +
             `Gene: <strong>${{esc(c.gene)}}</strong> · <code>${{esc(c.state)}}</code><br>` +
             `p − b: ${{esc(fmtNum(c.p_minus_b))}} · p − c: ${{esc(fmtNum(c.p_minus_c))}} · b − c: ${{esc(fmtNum(c.b_minus_c))}}<br>` +
             `Rank: ${{esc(rankStr)}}`
@@ -2520,12 +2673,13 @@ def render_report_html(
     searchInput.addEventListener("input", applyFilters);
     modFilter.addEventListener("change", applyFilters);
 
-    // --- 11. RFC-4180 Formula-Safe Offline CSV & JSON Export ---
+    // --- 11. RFC-4180 Unicode-NFKC Formula-Safe Offline CSV & JSON Export ---
     function csvCell(val) {{
       if (val === null || val === undefined) return "";
       if (typeof val === "number") return Number.isFinite(val) ? String(val) : "";
       let s = String(val);
-      if (/^[\\t\\r\\n ]*[=+\\-@]|^[\\t\\r\\n]/.test(s)) {{
+      const norm = typeof s.normalize === "function" ? s.normalize("NFKC") : s;
+      if (/^[\\t\\r\\n ]*[=+\\-@]|^[\\t\\r\\n]/.test(s) || /^[\\t\\r\\n ]*[=+\\-@]|^[\\t\\r\\n]/.test(norm)) {{
         s = "'" + s;
       }}
       if (/[",\\r\\n]/.test(s)) {{
@@ -2647,12 +2801,38 @@ def generate_report(
             records_snapshot=latest,
             write_sidecar=False,
         )
+        plate_plan_obj: dict[str, Any] | None = None
+        plate_plan_warning: str | None = None
+        plate_plan_path = store.run_dir / "plate_plan.json"
+        if plate_plan_path.is_file():
+            from cellscreen.plate import validate_plate_plan_for_run
+
+            try:
+                loaded_pp = json.loads(plate_plan_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                plate_plan_warning = f"Invalid plate_plan.json: {exc}"
+            else:
+                ok_pp, pp_err = validate_plate_plan_for_run(
+                    loaded_pp,
+                    manifest,
+                    latest,
+                    manifest_sha256=manifest_sha_before,
+                    csv_path=store.run_dir / "plate_map.csv",
+                    store=store,
+                    require_paired_csv=True,
+                )
+                if ok_pp:
+                    plate_plan_obj = loaded_pp
+                else:
+                    plate_plan_warning = pp_err or "Invalid or stale plate_plan.json."
         html_content = render_report_html(
             manifest,
             ordered_records,
             store=store,
             analysis=analysis,
             expected_fingerprints=eff_fps,
+            plate_plan=plate_plan_obj,
+            plate_plan_warning=plate_plan_warning,
         )
 
         target = Path(output_path).expanduser().resolve() if output_path else store.report_path

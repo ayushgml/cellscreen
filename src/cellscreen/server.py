@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 import uvicorn
@@ -67,6 +69,59 @@ class InferenceEngine(Protocol):
     def generate(self, req: CompletionRequest) -> EngineGeneration: ...
 
 
+def compute_checkpoint_sha256(model_path: str) -> str | None:
+    """Compute a deterministic 64-hex SHA-256 provenance digest for a local checkpoint directory.
+
+    Streams full contents of config/index/tokenizer JSONs AND every ``.safetensors`` weight shard
+    (in 4 MiB chunks) into the digest so any weight tensor value change—even preserving shape,
+    header, and byte length—produces a distinct digest. Returns None if not a local dir.
+    """
+    root = Path(model_path).expanduser()
+    if not root.is_dir():
+        return None
+    json_files = sorted(
+        p for p in root.iterdir()
+        if p.is_file() and p.name in {
+            "config.json",
+            "model.safetensors.index.json",
+            "tokenizer_config.json",
+            "generation_config.json",
+        }
+    )
+    st_files = sorted(p for p in root.iterdir() if p.is_file() and p.suffix == ".safetensors")
+    if not json_files and not st_files:
+        return None
+    manifest_entries: list[dict[str, Any]] = []
+    for jf in json_files:
+        manifest_entries.append(
+            {
+                "name": jf.name,
+                "size": jf.stat().st_size,
+                "sha256": hashlib.sha256(jf.read_bytes()).hexdigest(),
+            }
+        )
+    chunk_size = 4 * 1024 * 1024
+    for sf in st_files:
+        sz = sf.stat().st_size
+        fh_hash = hashlib.sha256()
+        with sf.open("rb") as fh:
+            while True:
+                buf = fh.read(chunk_size)
+                if not buf:
+                    break
+                fh_hash.update(buf)
+        manifest_entries.append(
+            {
+                "name": sf.name,
+                "size": sz,
+                "sha256": fh_hash.hexdigest(),
+            }
+        )
+    h = hashlib.sha256()
+    h.update(json.dumps(manifest_entries, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
 class MLXCellGemmaEngine:
     """Apple Silicon MLX inference backend for quantized CellGemma E4B."""
 
@@ -79,6 +134,7 @@ class MLXCellGemmaEngine:
         self._mlx_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cellscreen-mlx")
         self.model_path = model_path
         self.model_id = served_model_name or model_path
+        self.checkpoint_sha256 = compute_checkpoint_sha256(model_path)
         self._mlx_thread.submit(self._load, model_path).result()
 
     def _load(self, model_path: str) -> None:
@@ -359,6 +415,7 @@ def create_app(engine: InferenceEngine) -> FastAPI:
                 "cellscreen_metrics": {
                     "backend": engine.backend,
                     "checkpoint_path": getattr(engine, "model_path", None),
+                    "checkpoint_sha256": getattr(engine, "checkpoint_sha256", None),
                     "latency_ms": round(elapsed * 1000.0, 2),
                     "lock_wait_ms": round(lock_wait_s * 1000.0, 2),
                     "service_ms": round(service_s * 1000.0, 2),

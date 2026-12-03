@@ -630,6 +630,14 @@ def analyze_run(
             "orphan_vector_files": audit.orphan_vector_files,
         },
         "target_signature": target_signature.name,
+        "target_signature_spec": {
+            "name": target_signature.name,
+            "weights": dict(sorted(target_signature.weights.items())),
+            "description": target_signature.description,
+            "source_url": target_signature.source_url,
+            "release": target_signature.release,
+            "role": target_signature.role,
+        },
         "caveat": TRANSLATIONAL_READOUT_NOTE,
         "items": item_analyses,
     }
