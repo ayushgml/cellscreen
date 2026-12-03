@@ -37,8 +37,16 @@ writes everything to a folder you can resume, share or open as an interactive re
   MLP weights to 4-bit but keeps Gemma 4's Per-Layer Embeddings at 8-bit or bf16.
 - **Resumable by design.** All state lives in the run folder. Stop, restart, move machines or
   switch coding agents, and `cellscreen run` picks up where it stopped.
-- **An offline report.** One self-contained HTML file with a rank-salience plot, a
-  cross-perturbation heatmap, a sortable table and CSV and JSON export.
+- **An offline report.** One self-contained HTML file with full-vector NPZ contrasts (`p - b`,
+  `p - c`, `b - c`), bounded within-sign rank percentiles, linearly decomposable cancer programs
+  and Szalai death/proliferation plots, an embedded Wet-Lab Decision Dossier, a sortable table,
+  and formula-safe CSV/JSON export.
+- **Translational oncology toolkit (CPU).** Run tokenizer preflight (`preflight`), import
+  portable same-assay controls (`controls import`), match external resistance signatures
+  (`match`), benchmark against identity/mean-shift/Ridge (`eval`), export `.h5ad` (`export-h5ad`),
+  calibrate short-cap triage (`triage`), expand multi-context/multi-seed panels (`expand-panel`),
+  evaluate sampling stability (`stability`) and signed prior-corrected epistasis (`epistasis`),
+  and design randomized 24/96-well validation plates (`plate`).
 - **Agent skills included.** Run `cellscreen install-skills` to install bundled skills for
   Claude Code, Codex and Antigravity without cloning the repo.
 
@@ -125,10 +133,20 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 | `cellscreen health` | Check a local MLX or vLLM server and its status |
 | `cellscreen list-decoders` | List the 13 Stage-2 decoders |
 | `cellscreen examples` | List or inspect bundled example screen JSONs (`tahoe`, `k562`) |
-| `cellscreen init` | Create a run folder from `--from <file>` or `--example <name>` |
+| `cellscreen init` | Create a run folder from `--from <file>` or `--example <name>` (with optional `--controls-file`) |
+| `cellscreen preflight` | Tokenizer-only context-limit, wire-compatibility, and PLE RAM check before inference |
 | `cellscreen run` | Run or resume pending perturbations and refresh the report |
-| `cellscreen status` | Show progress and top genes from disk |
-| `cellscreen report` | Rebuild `report.html` |
+| `cellscreen status` | Show progress, integrity audit, and top genes from disk |
+| `cellscreen report` | Rebuild `report.html` (including Decision Dossier if `plate_plan.json` exists) |
+| `cellscreen controls import` | Import `.h5ad`/CSV/JSON/Parquet controls into a portable `controls_pack.json` |
+| `cellscreen match` | Zero-LLM signature reversal (`sRGES`/linear) across runs with Szalai viability flags |
+| `cellscreen eval` | Held-out evaluation vs identity, mean-shift, and training-only Ridge baseline |
+| `cellscreen export-h5ad` | Export validated vectors and layers to AnnData `.h5ad` (`[anndata]` extra) |
+| `cellscreen triage` | Export Stage-1 `shortlist.json` or run stratified short-cap (`2048` vs `8192`) calibration |
+| `cellscreen expand-panel` | Expand a manifest across control cell indices and/or sampling seeds |
+| `cellscreen stability` | Evaluate K=5 sampling stability at T=0.7 per frozen backend/checkpoint/control |
+| `cellscreen epistasis` | Compute signed prior-corrected epistasis `Delta - (c - b)` and Norman split eval |
+| `cellscreen plate` | Build randomized 96-well or 24-well validation layouts (`plate_plan.json` + `plate_map.csv`) |
 | `cellscreen handoff` | Write a short summary for another agent |
 | `cellscreen install-skills` | Install bundled skills for Claude Code, Codex, and Antigravity |
 

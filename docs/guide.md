@@ -228,19 +228,56 @@ it stopped.
 
 ```text
 runs/<id>/
-├── manifest.json         # the screen spec, with a stable item_id per perturbation
+├── manifest.json         # the screen spec, with condition item_id and execution policy
+├── controls_pack.json    # optional portable same-assay controls pack + measured-feature mask
 ├── results.jsonl         # one line per finished perturbation, appended as they complete
-├── vectors/<item>.npz    # full predicted expression and LFC arrays for every gene
-├── report.html           # offline interactive report
+├── vectors/*.npz         # immutable per-execution predicted expression, baseline, ctrl & LFC arrays
+├── analysis.json         # linearly decomposable program scores, Szalai covariates & contrasts
+├── telemetry.json        # boundary-separated server lock-wait, service & HTTP attempt timings
+├── plate_plan.json       # optional CPU 96/24-well randomized validation plate plan
+├── plate_map.csv         # paired RFC-4180 formula-safe well layout (shared layout_sha256)
+├── shortlist.json        # optional Stage-1 triage shortlist / Endpoint 5 calibration output
+├── report.html           # offline interactive report (full NPZ contrasts + Decision Dossier)
 └── HANDOFF.md            # optional summary for another agent (cellscreen handoff --write)
 ```
 
-Each line of `results.jsonl` records the raw model output, the parsed up and down genes, the
-top decoded genes with their LFC, summary statistics, token counts and latency.
+Each line of `results.jsonl` records the raw model output, parsed up/down genes, execution
+fingerprint, vector SHA-256, `finish_reason`, `at_token_cap`, token counts, and separated
+queue/service timings.
 
-`report.html` works offline. It has a rank-salience plot per perturbation, a heatmap that
-compares the most variable genes across perturbations, a sortable table, and CSV and JSON
-export.
+`report.html` works offline. It includes `p - b` / `p - c` / `b - c` contrast toggles backed
+directly by `vectors/*.npz`, bounded within-sign rank percentiles, linearly decomposable cancer
+programs with Szalai death/proliferation scatter plots, an embedded Wet-Lab Decision Dossier
+when `plate_plan.json` is present, a sortable table, and formula-safe CSV/JSON export.
+
+## Translational oncology & validation workflows (CPU)
+
+All downstream analysis commands run purely on CPU from saved run folders:
+
+```bash
+# 1. Check tokenizer context limits (e.g. 4,800 input limit on 24 GB L4) before running
+uv run cellscreen preflight runs/<id> --max-model-len 12992
+
+# 2. Import custom same-assay controls (.h5ad / CSV / JSON / Parquet) into a portable pack
+uv run cellscreen controls import my_controls.h5ad --dataset sciplex --output controls_pack.json
+uv run cellscreen init runs/<id> --from panel.json --controls-file controls_pack.json --allow-unvalidated-reference
+
+# 3. Reverse an external disease/resistance signature across runs (zero LLM calls)
+uv run cellscreen match --signature resistance.json runs/<id>
+
+# 4. Evaluate held-out predictions against identity, mean-shift, and training-only Ridge
+uv run cellscreen eval runs/<tahoe> runs/<sciplex> --truth truth.json --train train.json
+
+# 5. Export AnnData .h5ad for scanpy / pertpy / cell-eval2 (requires `uv sync --extra anndata`)
+uv run cellscreen export-h5ad runs/<id> --output runs/<id>/screen.h5ad
+
+# 6. Multi-context/seed panels, stability, signed epistasis, triage, and 24/96-well plates
+uv run cellscreen expand-panel runs/<base> --out runs/<panel> --cell-indices 0,1 --seeds 0,1,2,3,4 --temperature 0.7 --preflight
+uv run cellscreen stability runs/<panel> --json
+uv run cellscreen epistasis runs/<combo_run> --output runs/<combo_run>/epistasis.json
+uv run cellscreen triage runs/<short_2048> --full-run runs/<full_8192> --measured-json measured.json
+uv run cellscreen plate runs/<id> --format 96-well --seed 42
+```
 
 ## Use with coding agents
 

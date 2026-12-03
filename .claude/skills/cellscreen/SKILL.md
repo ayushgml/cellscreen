@@ -30,22 +30,33 @@ uv run cellscreen health --json        # works for MLX, mock, and vLLM servers
 - **NVIDIA GPU:** run vLLM with the flags in `docs/guide.md`.
 - **Dry run with no model:** `uv run cellscreen serve --mock --port 8410`.
 
-## 3. Create or resume the run
+## 3. Create, preflight, or resume the run
 
 ```bash
 uv run cellscreen init runs/<run_id> --from <spec.json>
+uv run cellscreen preflight runs/<run_id> --max-model-len 12992
 uv run cellscreen run runs/<run_id>                  # resumes; finished items are skipped
 uv run cellscreen run runs/<run_id> --limit 3        # quick pilot
 uv run cellscreen run runs/<run_id> --retry-errors
 ```
 
+Optional custom controls import: `uv run cellscreen controls import <file> --dataset <ds> --output controls_pack.json` and pass `--controls-file controls_pack.json` to `init`.
+
 Each perturbation generates up to 8,192 tokens and takes minutes (`--timeout` defaults to `1800` s;
 raise it if needed). Pick the decoder (`dataset`) that matches the assay:
 `uv run cellscreen list-decoders`.
 
-## 4. Report and hand off
+## 4. Downstream CPU analysis, report, and handoff
 
 ```bash
+uv run cellscreen match --signature <sig.json> runs/<run_id>
+uv run cellscreen eval runs/<tahoe> runs/<sciplex> --truth <truth.json> --train <train.json>
+uv run cellscreen export-h5ad runs/<run_id> --output runs/<run_id>/screen.h5ad
+uv run cellscreen expand-panel runs/<base> --out runs/<panel> --cell-indices 0,1 --seeds 0,1,2,3,4 --temperature 0.7 --preflight
+uv run cellscreen stability runs/<panel> --json
+uv run cellscreen epistasis runs/<run_id> --json
+uv run cellscreen triage runs/<short> --full-run runs/<full> --measured-json <meas.json>
+uv run cellscreen plate runs/<run_id> --format 96-well --seed 42
 uv run cellscreen report runs/<run_id>
 uv run cellscreen handoff runs/<run_id> --write
 ```

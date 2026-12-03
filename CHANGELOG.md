@@ -2,6 +2,38 @@
 
 All notable changes to CellScreen are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Gate 1 — Replay Integrity, Upstream Parity & Linear Cancer Programs:** Unified NPZ vector
+  validation (`p - c == (p - b) + (b - c)` within `1e-6`), upstream prompt sort & repeat-parse
+  parity modes, collision policy (`first_occurrence` / `drop_ambiguous` / `legacy_last_write`),
+  dataset-aware CRISPR direction (`Gene activation:` for `norman`), fixed-universe linearly
+  decomposable cancer programs (`HALLMARK_INTERFERON_ALPHA_RESPONSE`, `HALLMARK_APOPTOSIS`,
+  `HALLMARK_G2M_CHECKPOINT`) with Szalai death/proliferation scatter plots, and full-vector
+  Python-side `report.html` with `p - b` / `p - c` / `b - c` contrast toggles and bounded
+  within-sign rank percentiles.
+- **Gate 2 — Execution Identity, Immutable Storage, Preflight & Telemetry:** Condition `item_id`
+  separated from `execution_fingerprint` for hybrid MLX/vLLM resume, immutable per-publication
+  vector paths, end-to-end per-item seed/generation overrides, tokenizer-only `cellscreen preflight`,
+  conditional `--no-top-k` / `--served-model-name`, and boundary-separated server `gpu_lock` wait
+  vs service vs HTTP attempt telemetry (`telemetry.json`).
+- **Gate 3 — Signature Reversal, `.h5ad` Export, Eval, Phase A Priors & Portable Controls:**
+  Two-pass streaming `cellscreen match` (Chen et al. 2017 `sRGES` + linear reversal + Szalai
+  viability flags), AnnData `.h5ad` export (`cellscreen export-h5ad`), Section 4A Endpoint 2
+  held-out evaluator (`cellscreen eval`), auditable Phase A priors (`HGNCResolver`, GMT parser,
+  `DepMap24Q4Store`), portable `controls_pack.json` ingestion (`cellscreen controls import`) with
+  measured-feature masks and Endpoint 1 `sciplex` qualification, plus offline dose-response and
+  matched-context transcriptional contrast.
+- **Gate 4 — Short-Cap Triage Gate, Multi-Context Panels/Stability, Signed Epistasis & CPU Plates:**
+  Stratified Endpoint 5 triage calibration (`cellscreen triage`, `shortlist.json`), panel/seed
+  expansion (`cellscreen expand-panel`) distinguishing technical cell indices from biological units,
+  Endpoint 3 sampling stability (`cellscreen stability`) with full checkpoint SHA-256 hashing,
+  signed prior-corrected epistasis `Delta - (c - b)` + 3-arm uncertainty + Endpoint 4 Norman split
+  evaluator (`cellscreen epistasis`), CPU 24/96-well plate layout selector (`cellscreen plate`,
+  `plate_plan.json`, Unicode-NFKC formula-safe `plate_map.csv`, embedded `report.html` Decision
+  Dossier), and reproducible Endpoint 6 pilot benchmark (`scripts/benchmark_plate_pilot.py`).
+
 ## [0.1.0] — 2026-12-02
 
 Initial open-source release of CellScreen.
