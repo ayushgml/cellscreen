@@ -180,12 +180,22 @@ class AsyncScreenFanner:
 
                 async with sem:
                     try:
-                        pert_text = format_perturbation_text(spec, kg_sentences=kg_sentences)
+                        sort_mode = manifest.effective_prompt_sort_mode()
+                        parse_mode = manifest.effective_parse_mode()
+                        collision_policy = manifest.effective_collision_policy()
+                        direction_mode = manifest.effective_crispr_direction_mode()
+                        pert_text = format_perturbation_text(
+                            spec,
+                            kg_sentences=kg_sentences,
+                            dataset=manifest.dataset,
+                            direction_mode=direction_mode,
+                        )
                         inner_prompt = build_cellgemma_prompt(
                             pert_text,
                             cell.genes,
                             cell.ctrl_expr,
                             cell.baseline,
+                            sort_mode=sort_mode,
                         )
                         wrapped = wrap_gemma4_turn(inner_prompt)
                         data = await self._request_completion(client, base_url, manifest, wrapped)
@@ -200,8 +210,10 @@ class AsyncScreenFanner:
                             cell.genes,
                             cell.ctrl_expr,
                             cell.baseline,
+                            parse_mode=parse_mode,
+                            collision_policy=collision_policy,
                         )
-                        vector_rel = self.store.save_vectors(
+                        vector_rel, vector_sha = self.store.save_vectors_with_digest(
                             spec.item_id,
                             cell.genes,
                             cell.ctrl_expr,
@@ -231,7 +243,15 @@ class AsyncScreenFanner:
                             max_abs_lfc=round(recon.max_abs_lfc, 5),
                             mean_abs_lfc=round(recon.mean_abs_lfc, 5),
                             l2_lfc=round(recon.l2_lfc, 5),
+                            max_abs_model_increment=round(recon.max_abs_model_increment, 5),
+                            l2_model_increment=round(recon.l2_model_increment, 5),
                             vector_file=vector_rel,
+                            vector_sha256=vector_sha,
+                            provenance_status="recorded",
+                            cell_line=cell.cell_line,
+                            cell_line_id=cell.cell_line_id,
+                            expression_scale=cell.expression_scale,
+                            parse_diagnostics=recon.parse_diagnostics,
                             metadata=spec.metadata,
                         )
                     except Exception as exc:  # noqa: BLE001

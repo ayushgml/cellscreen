@@ -15,7 +15,7 @@ from cellscreen.constants import DATASET_REGISTRY, DEFAULT_HF_MODEL_ID
 
 @dataclass(frozen=True)
 class ControlCellData:
-    """Baseline control expression and dataset-wide mean-shift prediction."""
+    """Baseline control expression, mean-shift prediction, and cell-line provenance."""
 
     dataset: str
     cell_idx: int
@@ -24,6 +24,9 @@ class ControlCellData:
     mean_delta: np.ndarray
     baseline: np.ndarray
     cell_metadata: dict[str, Any]
+    cell_line: str | None = None
+    cell_line_id: str | None = None
+    expression_scale: str | None = None
 
 
 class CellGemmaAssetManager:
@@ -34,10 +37,12 @@ class CellGemmaAssetManager:
         model_id: str = DEFAULT_HF_MODEL_ID,
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
+        revision: str | None = None,
     ) -> None:
         self.model_id = model_id
         self.cache_dir = str(cache_dir) if cache_dir is not None else None
         self.local_files_only = local_files_only
+        self.revision = revision
         self._controls_cache: dict[str, Any] | None = None
         self._kg_cache: dict[str, str] | None = None
         self._mean_delta_cache: dict[str, dict[str, float]] = {}
@@ -53,6 +58,7 @@ class CellGemmaAssetManager:
             filename=filename,
             cache_dir=self.cache_dir,
             local_files_only=self.local_files_only,
+            revision=self.revision,
         )
         return Path(path)
 
@@ -92,7 +98,7 @@ class CellGemmaAssetManager:
         return self._controls_cache
 
     def load_control_cell(self, dataset: str, cell_idx: int = 0) -> ControlCellData:
-        """Load baseline control expression and mean-shift prediction for a dataset/cell index."""
+        """Load baseline control expression, mean-shift baseline, and dataset-level provenance."""
         ds = dataset.strip().lower()
         controls_all = self.load_controls_all()
         if ds not in controls_all:
@@ -113,7 +119,19 @@ class CellGemmaAssetManager:
         mean_deltas = self.load_mean_deltas(ds)
         mean_vec = np.asarray([mean_deltas.get(g, 0.0) for g in genes], dtype=np.float32)
         baseline = np.maximum(0.0, ctrl_expr + mean_vec)
-        cell_meta = {k: v for k, v in cell.items() if k != "expression"}
+
+        # Propagate dataset-level provenance (e.g. A549 / CVCL_0023, K562 / CVCL_0004)
+        # alongside per-cell metadata without letting cell keys erase parent identity.
+        parent_meta = {
+            k: v for k, v in ds_controls.items() if k not in ("genes", "cells")
+        }
+        cell_meta = {**parent_meta, **{k: v for k, v in cell.items() if k != "expression"}}
+        cell_line = str(cell_meta["cell_line"]) if cell_meta.get("cell_line") is not None else None
+        cell_line_id = (
+            str(cell_meta["cell_line_id"]) if cell_meta.get("cell_line_id") is not None else None
+        )
+        expression_scale = DATASET_REGISTRY.get(ds, {}).get("expression_scale")
+
         return ControlCellData(
             dataset=ds,
             cell_idx=cell_idx,
@@ -122,4 +140,7 @@ class CellGemmaAssetManager:
             mean_delta=mean_vec,
             baseline=baseline,
             cell_metadata=cell_meta,
+            cell_line=cell_line,
+            cell_line_id=cell_line_id,
+            expression_scale=expression_scale,
         )

@@ -32,6 +32,7 @@ from cellscreen.bundled import (
     resolve_example_path,
 )
 from cellscreen.constants import (
+    CURRENT_MANIFEST_SCHEMA_VERSION,
     DATASET_REGISTRY,
     DEFAULT_CONCURRENCY,
     DEFAULT_HF_MODEL_ID,
@@ -279,6 +280,7 @@ def init_cmd(
         if not dataset:
             raise typer.BadParameter("--dataset is required when --from contains a bare perturbation list")
         manifest = RunManifest(
+            schema_version=CURRENT_MANIFEST_SCHEMA_VERSION,
             run_id=_slugify(run_dir.name),
             title=f"CellScreen · {run_dir.name}",
             dataset=dataset.lower(),
@@ -291,6 +293,8 @@ def init_cmd(
             perturbations=[PerturbationSpec.model_validate(item) for item in raw],
         )
     else:
+        if "schema_version" not in raw or not raw["schema_version"]:
+            raw["schema_version"] = CURRENT_MANIFEST_SCHEMA_VERSION
         if dataset is not None:
             raw["dataset"] = dataset.lower()
         if cell_idx is not None:

@@ -10,11 +10,18 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from cellscreen.constants import (
+    CURRENT_MANIFEST_SCHEMA_VERSION,
     DEFAULT_HF_MODEL_ID,
     DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT,
     DEFAULT_TEMPERATURE,
+    CollisionPolicy,
+    CrisprDirection,
+    CrisprDirectionMode,
+    ParseMode,
+    PromptSortMode,
+    ProvenanceStatus,
 )
 
 Modality = Literal[
@@ -35,9 +42,10 @@ class PerturbationComponent(BaseModel):
     drug_name: str | None = None
     smiles: str | None = None
     concentration: str | None = None
-    # Genetic knockdown / cytokine fields
+    # Genetic knockdown / activation / cytokine fields
     gene: str | None = None
     kg_sentence: str | None = None
+    direction: CrisprDirection | None = None
     # Clinical treatment plain-text name
     treatment: str | None = None
     # Raw preformatted perturbation text escape hatch
@@ -75,6 +83,7 @@ class PerturbationSpec(BaseModel):
     concentration: str | None = None
     gene: str | None = None
     kg_sentence: str | None = None
+    direction: CrisprDirection | None = None
     treatment: str | None = None
     raw_text: str | None = None
     # For combinatorial perturbations (e.g. dual CRISPR or drug + cytokine)
@@ -98,6 +107,7 @@ class PerturbationSpec(BaseModel):
                 concentration=self.concentration,
                 gene=self.gene,
                 kg_sentence=self.kg_sentence,
+                direction=self.direction,
                 treatment=self.treatment,
                 raw_text=self.raw_text,
             )
@@ -122,6 +132,7 @@ class PerturbationSpec(BaseModel):
                 concentration=self.concentration,
                 gene=self.gene,
                 kg_sentence=self.kg_sentence,
+                direction=self.direction,
                 treatment=self.treatment,
                 raw_text=self.raw_text,
             )
@@ -141,7 +152,7 @@ class GenerationConfig(BaseModel):
 class RunManifest(BaseModel):
     """Stateless, immutable specification of a CellScreen run stored at manifest.json."""
 
-    schema_version: str = "1.0"
+    schema_version: str = CURRENT_MANIFEST_SCHEMA_VERSION
     run_id: str
     title: str = "CellScreen Perturbation Screen"
     notes: str = ""
@@ -150,10 +161,35 @@ class RunManifest(BaseModel):
     model_id: str = DEFAULT_HF_MODEL_ID
     server_url: str = f"http://{DEFAULT_SERVER_HOST}:{DEFAULT_SERVER_PORT}"
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
+    prompt_sort_mode: PromptSortMode | None = None
+    parse_mode: ParseMode | None = None
+    collision_policy: CollisionPolicy | None = None
+    crispr_direction_mode: CrisprDirectionMode | None = None
+    expected_genes_sha256: str | None = None
     perturbations: list[PerturbationSpec] = Field(default_factory=list)
     created_at: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat()
     )
+
+    def effective_prompt_sort_mode(self) -> PromptSortMode:
+        if self.prompt_sort_mode is not None:
+            return self.prompt_sort_mode
+        return "legacy_v1" if self.schema_version == "1.0" else "upstream_parity"
+
+    def effective_parse_mode(self) -> ParseMode:
+        if self.parse_mode is not None:
+            return self.parse_mode
+        return "legacy_dedup_v1" if self.schema_version == "1.0" else "upstream_repeats"
+
+    def effective_collision_policy(self) -> CollisionPolicy:
+        if self.collision_policy is not None:
+            return self.collision_policy
+        return "legacy_last_write" if self.schema_version == "1.0" else "first_occurrence"
+
+    def effective_crispr_direction_mode(self) -> CrisprDirectionMode:
+        if self.crispr_direction_mode is not None:
+            return self.crispr_direction_mode
+        return "legacy_knockdown_v1" if self.schema_version == "1.0" else "dataset_aware"
 
 
 class GeneEffect(BaseModel):
@@ -195,7 +231,15 @@ class ScreenResultRecord(BaseModel):
     max_abs_lfc: float = 0.0
     mean_abs_lfc: float = 0.0
     l2_lfc: float = 0.0
+    max_abs_model_increment: float | None = None
+    l2_model_increment: float | None = None
     vector_file: str | None = None
+    vector_sha256: str | None = None
+    provenance_status: ProvenanceStatus = "unknown"
+    cell_line: str | None = None
+    cell_line_id: str | None = None
+    expression_scale: str | None = None
+    parse_diagnostics: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -215,3 +259,4 @@ class RunStatusSummary(BaseModel):
     report_exists: bool
     pending_ids: list[str] = Field(default_factory=list)
     failed_ids: list[str] = Field(default_factory=list)
+    invalid_vector_ids: list[str] = Field(default_factory=list)
