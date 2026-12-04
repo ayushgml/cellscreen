@@ -823,6 +823,111 @@ def controls_import_cmd(
         )
 
 
+@app.command("response")
+def response_cmd(
+    drug: list[str] = typer.Option(..., "--drug", help="Drug name to compare (repeatable)."),
+    models: Path = typer.Option(..., "--models", exists=True, dir_okay=False, readable=True),
+    depmap_release: str = typer.Option(..., "--depmap-release"),
+    prism_matrix: Path | None = typer.Option(None, "--prism-matrix", exists=True, dir_okay=False),
+    prism_treatments: Path | None = typer.Option(None, "--prism-treatments", exists=True, dir_okay=False),
+    prism_release: str | None = typer.Option(None, "--prism-release"),
+    gdsc_wells: Path | None = typer.Option(None, "--gdsc-wells", exists=True, dir_okay=False),
+    gdsc_compounds: Path | None = typer.Option(None, "--gdsc-compounds", exists=True, dir_okay=False),
+    gdsc_release: str | None = typer.Option(None, "--gdsc-release"),
+    mutations: Path | None = typer.Option(None, "--mutations", exists=True, dir_okay=False),
+    gene_effects: Path | None = typer.Option(None, "--gene-effects", exists=True, dir_okay=False),
+    gene: list[str] | None = typer.Option(None, "--gene", help="DepMap gene symbol (repeatable)."),
+    line: list[str] | None = typer.Option(None, "--cell-line", help="Cell line or stable ID (repeatable)."),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Write a complete JSON comparison."),
+    html_path: Path | None = typer.Option(None, "--html", help="Write an offline HTML comparison."),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Write a CSV of observed dose points."),
+    as_json: bool = typer.Option(False, "--json", help="Emit the complete comparison to stdout."),
+) -> None:
+    """Compare measured drug viability across cell lines with local DepMap context."""
+    from cellscreen.evidence import (
+        validate_evidence_destination,
+        write_evidence_json,
+        write_evidence_text,
+    )
+    from cellscreen.response import (
+        DepMapInput,
+        GdscInput,
+        PrismInput,
+        compare_responses,
+        response_csv,
+        response_html,
+    )
+
+    prism = None
+    if prism_matrix or prism_treatments or prism_release:
+        if not prism_matrix or not prism_treatments or not prism_release:
+            raise typer.BadParameter("PRISM requires --prism-matrix, --prism-treatments and --prism-release.")
+        prism = PrismInput(prism_matrix, prism_treatments, prism_release)
+    gdsc = None
+    if gdsc_wells or gdsc_compounds or gdsc_release:
+        if not gdsc_wells or not gdsc_compounds or not gdsc_release:
+            raise typer.BadParameter("GDSC2 requires --gdsc-wells, --gdsc-compounds and --gdsc-release.")
+        gdsc = GdscInput(gdsc_wells, gdsc_compounds, gdsc_release)
+    inputs = (models, mutations, gene_effects, prism_matrix, prism_treatments, gdsc_wells, gdsc_compounds)
+    try:
+        destinations = [
+            validate_evidence_destination(path, mode="response", inputs=inputs)
+            if path is not None else None
+            for path in (output, html_path, csv_path)
+        ]
+        files = [path for path in destinations if path is not None]
+        if len(files) != len(set(files)):
+            raise ValueError("Use a distinct file for each response output format.")
+        report = compare_responses(
+            drug, depmap=DepMapInput(models, depmap_release, mutations, gene_effects),
+            prism=prism, gdsc=gdsc, cell_lines=line, genes=gene,
+        )
+        json_out, html_out, csv_out = destinations
+        if json_out is not None:
+            write_evidence_json(json_out, report)
+        if html_out is not None:
+            write_evidence_text(html_out, response_html(report), mode="response")
+        if csv_out is not None:
+            write_evidence_text(csv_out, response_csv(report), mode="response")
+    except (OSError, TypeError, KeyError, ValueError, OverflowError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if as_json:
+        typer.echo(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
+    else:
+        n_points = sum(len(curve["points"]) for curve in report["curves"])
+        typer.echo(f"{len(report['curves'])} measured curves with {n_points} observed dose points.")
+
+
+lincs_app = typer.Typer(help="Prepare local SigCom LINCS chemical signatures.")
+app.add_typer(lincs_app, name="lincs")
+
+
+@lincs_app.command("import")
+def lincs_import_cmd(
+    metadata: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    profiles: Path = typer.Option(..., "--profiles", exists=True, file_okay=False, readable=True),
+    landmarks: Path = typer.Option(..., "--landmarks", exists=True, dir_okay=False, readable=True),
+    release: str = typer.Option(..., "--release", help="Pinned public LINCS collection or revision."),
+    output: Path = typer.Option(..., "--output", "-o"),
+) -> None:
+    """Import local SigCom metadata and per-signature CD-coefficient TSV files."""
+    from cellscreen.evidence import validate_evidence_destination, write_evidence_json
+    from cellscreen.lincs import import_sigcom
+
+    try:
+        target = validate_evidence_destination(output, inputs=(metadata, landmarks))
+        if target.is_relative_to(profiles.resolve()):
+            raise ValueError("Keep the LINCS reference outside the input profiles directory.")
+        reference = import_sigcom(metadata, profiles, landmarks, release=release)
+        write_evidence_json(target, reference.model_dump())
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(
+        f"Imported {len(reference.profiles)} LINCS signatures on "
+        f"{len(reference.genes)} shared landmark genes to {output}"
+    )
+
+
 @app.command("match")
 def match_cmd(
     run_dirs: list[Path] = typer.Argument(..., help="One or more CellScreen run directories"),
@@ -837,12 +942,53 @@ def match_cmd(
     up: list[str] | None = typer.Option(None, "--up", help="Disease-up gene symbol (repeatable)"),
     down: list[str] | None = typer.Option(None, "--down", help="Disease-down gene symbol (repeatable)"),
     name: str = typer.Option("query_signature", "--name", help="Signature name when passing --up/--down"),
+    lincs: Path | None = typer.Option(None, "--lincs", exists=True, dir_okay=False, readable=True),
+    item_id: str | None = typer.Option(None, "--item-id", help="Saved treatment to query in LINCS."),
+    same_cell_line: bool = typer.Option(False, "--same-cell-line", help="Keep same-line LINCS hits."),
+    min_genes: int = typer.Option(50, "--min-genes", min=3, help="Minimum shared LINCS genes."),
+    top: int = typer.Option(20, "--top", min=1, max=100, help="Maximum reported LINCS signatures."),
     allow_mixed_provenance: bool = typer.Option(False, "--allow-mixed-provenance"),
     output: Path | None = typer.Option(None, "--output", "-o", help="Optional JSON output path"),
     as_json: bool = typer.Option(False, "--json", help="Emit full JSON to stdout"),
 ) -> None:
-    """Zero-LLM directional signature reversal ranking over saved p - b vectors across runs."""
+    """Rank directional reversals or compare a saved drug response with measured LINCS."""
     from cellscreen.match import DirectionalSignature, match_signature_across_runs
+
+    if lincs is not None:
+        from rich.text import Text
+
+        from cellscreen.evidence import validate_evidence_destination, write_evidence_json
+        from cellscreen.lincs import LincsReference, match_lincs_run
+
+        if len(run_dirs) != 1 or not item_id or signature is not None or up or down:
+            raise typer.BadParameter("LINCS matching requires one run and --item-id.")
+        try:
+            reference = LincsReference.model_validate_json(lincs.read_bytes())
+            matches = match_lincs_run(
+                RunStore(run_dirs[0]), reference, item_id, same_cell_line=same_cell_line,
+                min_genes=min_genes, limit=top, allow_mixed_provenance=allow_mixed_provenance,
+            )
+            if output is not None:
+                target = validate_evidence_destination(output, mode="lincs", inputs=(lincs,))
+                write_evidence_json(target, matches)
+        except (OSError, TypeError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if as_json:
+            typer.echo(json.dumps(matches, ensure_ascii=False, allow_nan=False, indent=2))
+            return
+        table = Table(title=f"LINCS response similarity · {matches['shared_measured_genes']} landmark genes")
+        for heading in ("Compound", "Cell line", "Dose (µM)", "Hours", "Spearman", "Contributing genes"):
+            table.add_column(heading)
+        for hit in matches["hits"]:
+            genes = ", ".join(gene["symbol"] for gene in hit["genes"][:5])
+            table.add_row(Text(hit["compound"]), Text(hit["cell_line"]), f"{hit['dose_um']:g}",
+                          f"{hit['exposure_hours']:g}", f"{hit['spearman']:+.3f}", genes)
+        console.print(table)
+        if not matches["hits"]:
+            typer.echo("No LINCS signatures met the selected filters.")
+        return
+    if item_id is not None or same_cell_line or min_genes != 50 or top != 20:
+        raise typer.BadParameter("LINCS matching options require --lincs.")
 
     if signature is not None:
         sig = DirectionalSignature.from_json_file(signature)

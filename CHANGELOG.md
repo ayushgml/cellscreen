@@ -2,6 +2,16 @@
 
 All notable changes to CellScreen are documented in this file.
 
+## [0.4.0] — 2026-12-04
+
+- Compare observed PRISM and GDSC2 dose responses across cell lines with
+  DepMap mutation and CRISPR dependency annotations. Export offline HTML,
+  CSV dose points, and JSON with source checksums.
+- Match a saved prediction to measured LINCS drug signatures. Display
+  rank correlation and contributing landmark genes for each hit.
+- Validate the new workflows across multiple drugs, cell lines, and cancers.
+  [Validation results](docs/validation-v0.4.0.md)
+
 ## [0.3.0] — 2026-12-04
 
 - Import pinned Tahoe and sci-Plex RNA-response references and compare them with

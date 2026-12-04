@@ -413,6 +413,84 @@ class DepMapModelRecord:
     cellosaurus_id: str | None  # CVCL_xxxx
     oncotree_lineage: str | None = None
     oncotree_primary_disease: str | None = None
+    sanger_model_id: str | None = None
+    cosmic_id: str | None = None
+
+
+def load_depmap_models(path: Path) -> dict[str, DepMapModelRecord]:
+    """Read the authoritative crosswalk for DepMap, Cellosaurus, and GDSC model IDs."""
+    models: dict[str, DepMapModelRecord] = {}
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if "ModelID" not in (reader.fieldnames or []):
+            raise ValueError(f"{path.name} has no DepMap ModelID column.")
+        for row in reader:
+            ach = (row.get("ModelID") or "").strip().upper()
+            if not ach:
+                continue
+            cvcl_raw = (row.get("CellosaurusID") or row.get("RRID") or "").strip().upper()
+            cvcl = cvcl_raw if cvcl_raw and cvcl_raw not in ("NA", "N/A", "NONE") else None
+            rec = DepMapModelRecord(
+                model_id=ach,
+                cell_line_name=(row.get("CellLineName") or row.get("StrippedCellLineName") or "").strip(),
+                cellosaurus_id=cvcl,
+                oncotree_lineage=(row.get("OncotreeLineage") or "").strip() or None,
+                oncotree_primary_disease=(row.get("OncotreePrimaryDisease") or "").strip() or None,
+                sanger_model_id=(row.get("SangerModelID") or "").strip().upper() or None,
+                cosmic_id=(row.get("COSMICID") or "").strip() or None,
+            )
+            if ach in models and models[ach] != rec:
+                raise ValueError(f"Conflicting duplicate ModelID {ach!r} in {path.name}.")
+            models[ach] = rec
+    return models
+
+
+def load_depmap_gene_effects(
+    path: Path, *, hgnc: HGNCResolver | None = None,
+    model_ids: set[str] | None = None, genes: set[str] | None = None,
+) -> tuple[dict[str, dict[str, float]], dict[str, list[str]]]:
+    """Read all or selected Chronos gene effects, excluding ambiguous columns."""
+    gene_effects: dict[str, dict[str, float]] = {}
+    raw_cols_by_sym: dict[str, list[str]] = {}
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if not header or len(header) < 2:
+            raise ValueError(f"Malformed DepMap CRISPRGeneEffect.csv header in {path.name}")
+        selected = {}
+        for idx, col in enumerate(header[1:], start=1):
+            raw_col = col.strip()
+            match = _DEPMAP_COL_RE.match(raw_col)
+            sym = (match.group(1) if match else raw_col).strip().upper()
+            if hgnc is not None:
+                res = hgnc.resolve(sym)
+                if res.status == "ambiguous" or res.status == "withdrawn":
+                    continue
+                sym = res.resolved_symbol or sym
+            if sym and (genes is None or sym in genes):
+                raw_cols_by_sym.setdefault(sym, []).append(raw_col)
+                selected[idx] = sym
+        duplicates = {sym: cols for sym, cols in raw_cols_by_sym.items() if len(cols) > 1}
+        columns = [(idx, sym) for idx, sym in selected.items() if sym not in duplicates]
+        for row in reader:
+            if not row:
+                continue
+            ach = row[0].strip().upper()
+            if model_ids is not None and ach not in model_ids:
+                continue
+            effect = {}
+            for idx, sym in columns:
+                if idx >= len(row):
+                    break
+                try:
+                    val = float(row[idx])
+                except ValueError:
+                    continue
+                if math.isfinite(val):
+                    effect[sym] = val
+            if ach:
+                gene_effects[ach] = effect
+    return gene_effects, duplicates
 
 
 @dataclass
@@ -508,85 +586,16 @@ class DepMap24Q4Store:
                 matched_official = dm_manifest
         official_verified = matched_official is not None
 
-        models_by_ach: dict[str, DepMapModelRecord] = {}
+        models_by_ach = load_depmap_models(m_path)
         cvcl_to_achs: dict[str, list[str]] = {}
-        with m_path.open("r", encoding="utf-8", newline="") as fh:
-            reader = csv.DictReader(fh)
-            for row in reader:
-                ach = (row.get("ModelID") or "").strip().upper()
-                if not ach:
-                    continue
-                cvcl_raw = (row.get("CellosaurusID") or row.get("RRID") or "").strip().upper()
-                cvcl = cvcl_raw if cvcl_raw and cvcl_raw not in ("NA", "N/A", "NONE") else None
-                rec = DepMapModelRecord(
-                    model_id=ach,
-                    cell_line_name=(row.get("CellLineName") or row.get("StrippedCellLineName") or "").strip(),
-                    cellosaurus_id=cvcl,
-                    oncotree_lineage=(row.get("OncotreeLineage") or "").strip() or None,
-                    oncotree_primary_disease=(row.get("OncotreePrimaryDisease") or "").strip() or None,
-                )
-                if ach in models_by_ach:
-                    if models_by_ach[ach] != rec:
-                        raise ValueError(
-                            f"Conflicting duplicate ModelID '{ach}' in {m_path.name}: "
-                            f"{models_by_ach[ach]} != {rec}."
-                        )
-                    continue
-                models_by_ach[ach] = rec
-                if cvcl is not None:
-                    cvcl_to_achs.setdefault(cvcl, []).append(ach)
+        for ach, model in models_by_ach.items():
+            if model.cellosaurus_id is not None:
+                cvcl_to_achs.setdefault(model.cellosaurus_id, []).append(ach)
 
         for cvcl, achs in cvcl_to_achs.items():
             cvcl_to_achs[cvcl] = sorted(set(achs))
 
-        gene_effects: dict[str, dict[str, float]] = {}
-        raw_cols_by_sym: dict[str, list[str]] = {}
-        with g_path.open("r", encoding="utf-8", newline="") as fh:
-            reader = csv.reader(fh)
-            header = next(reader, None)
-            if not header or len(header) < 2:
-                raise ValueError(f"Malformed DepMap CRISPRGeneEffect.csv header in {g_path.name}")
-            col_genes: list[str | None] = [None]
-            for col in header[1:]:
-                raw_col = col.strip()
-                m = _DEPMAP_COL_RE.match(raw_col)
-                sym = (m.group(1) if m else raw_col).strip().upper()
-                if hgnc is not None:
-                    res = hgnc.resolve(sym)
-                    if res.status == "ambiguous" or res.status == "withdrawn":
-                        sym = ""
-                    elif res.resolved_symbol is not None:
-                        sym = res.resolved_symbol
-                if sym:
-                    raw_cols_by_sym.setdefault(sym, []).append(raw_col)
-                col_genes.append(sym or None)
-
-            duplicate_symbol_columns = {
-                sym: cols for sym, cols in raw_cols_by_sym.items() if len(cols) > 1
-            }
-
-            for row in reader:
-                if not row:
-                    continue
-                ach = row[0].strip().upper()
-                if not ach:
-                    continue
-                eff_map: dict[str, float] = {}
-                for idx in range(1, min(len(row), len(col_genes))):
-                    gene = col_genes[idx]
-                    # Never silently overwrite colliding columns resolving to the same HGNC symbol
-                    if not gene or gene in duplicate_symbol_columns:
-                        continue
-                    val_str = row[idx].strip()
-                    if not val_str or val_str.upper() in ("NA", "NAN", "NULL"):
-                        continue
-                    try:
-                        val = float(val_str)
-                    except ValueError:
-                        continue
-                    if math.isfinite(val):
-                        eff_map[gene] = val
-                gene_effects[ach] = eff_map
+        gene_effects, duplicate_symbol_columns = load_depmap_gene_effects(g_path, hgnc=hgnc)
 
         provenance = {
             "release": (

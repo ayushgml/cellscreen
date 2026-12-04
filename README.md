@@ -51,6 +51,10 @@ writes everything to a folder you can resume, share or open as an interactive re
   references or import your own treated and vehicle-control AnnData. The offline
   report links both comparisons to their source and includes gene-direction and
   baseline scores. [Measured evidence guide](docs/measured-evidence.md)
+- **Compare drugs across cell lines.** Plot observed PRISM and GDSC2 viability
+  with DepMap mutation and dependency context. Search local LINCS references
+  for similar RNA responses and see the genes behind each match.
+  [Drug response and LINCS guide](docs/drug-response.md)
 - **Agent skills included.** Run `cellscreen install-skills` to install bundled skills for
   Claude Code, Codex and Antigravity without cloning the repo.
 

@@ -97,7 +97,7 @@ def _is_valid_sha256(value: str | None) -> bool:
     return isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value.strip().lower()) is not None
 
 
-def _csv_cell(val: Any) -> str:
+def spreadsheet_csv_cell(val: Any) -> str:
     """RFC-4180 + Unicode-NFKC spreadsheet-formula-safe CSV cell formatting.
 
     Checks NFKC-normalized prefix so full-width formula glyphs (e.g. U+FF1D '＝') are
@@ -121,9 +121,9 @@ def _csv_cell(val: Any) -> str:
 
 
 def _render_plate_csv_text(wells: list[dict[str, Any]]) -> str:
-    lines = [",".join(_csv_cell(c) for c in PLATE_CSV_COLUMNS)]
+    lines = [",".join(spreadsheet_csv_cell(c) for c in PLATE_CSV_COLUMNS)]
     for w in wells:
-        lines.append(",".join(_csv_cell(w.get(c)) for c in PLATE_CSV_COLUMNS))
+        lines.append(",".join(spreadsheet_csv_cell(w.get(c)) for c in PLATE_CSV_COLUMNS))
     return "\r\n".join(lines) + "\r\n"
 
 

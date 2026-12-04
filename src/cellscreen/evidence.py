@@ -9,9 +9,11 @@ import math
 import os
 import re
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -69,8 +71,11 @@ COMPOUND_ALIASES = {
 CANONICAL_DRUGS = frozenset(COMPOUND_ALIASES.values())
 CELL_LINES = {
     "a549": "CVCL_0023", "nci-h460": "CVCL_0459", "bt-474": "CVCL_0179",
+    "ncih460": "CVCL_0459", "bt474": "CVCL_0179",
     "ht-29": "CVCL_0320", "sk-mel-2": "CVCL_0069", "panc-1": "CVCL_0480",
+    "ht29": "CVCL_0320", "skmel2": "CVCL_0069", "panc1": "CVCL_0480",
     "mcf7": "CVCL_0031", "mcf-7": "CVCL_0031", "k562": "CVCL_0004",
+    "k-562": "CVCL_0004",
 }
 
 
@@ -192,23 +197,35 @@ def validate_evidence_destination(
     return target
 
 
-def write_evidence_json(path: Path, payload: dict[str, Any]) -> None:
-    """Publish one complete, deterministic JSON artifact."""
-    path = validate_evidence_destination(path, mode=payload.get("mode"))
+@contextmanager
+def _evidence_output(path: Path, mode: str | None) -> Iterator[IO[str]]:
+    path = validate_evidence_destination(path, mode=mode)
     path.parent.mkdir(parents=True, exist_ok=True)
     with acquire_path_lock(path):
         tmp = None
         try:
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
                 tmp = Path(out.name)
-                json.dump(payload, out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-                out.write("\n")
+                yield out
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(tmp, path)
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
+
+
+def write_evidence_json(path: Path, payload: dict[str, Any]) -> None:
+    """Publish one complete, deterministic JSON artifact."""
+    with _evidence_output(path, payload.get("mode")) as out:
+        json.dump(payload, out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        out.write("\n")
+
+
+def write_evidence_text(path: Path, text: str, *, mode: str | None = None) -> None:
+    """Publish a standalone evidence report without replacing run state."""
+    with _evidence_output(path, mode) as out:
+        out.write(text)
 
 
 def _read_tahoe_parquet(
