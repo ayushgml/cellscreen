@@ -610,6 +610,60 @@ def status_cmd(
         console.print(table)
 
 
+
+evidence_app = typer.Typer(no_args_is_help=True, help="Import and compare measured RNA profiles.")
+app.add_typer(evidence_app, name="evidence")
+
+
+@evidence_app.command("import")
+def evidence_import_cmd(
+    reference: Path = typer.Argument(..., exists=True, readable=True),
+    source: str = typer.Option(..., "--source", help="tahoe or sciplex"),
+    release: str = typer.Option(..., "--release", help="Source release or accession"),
+    cell_line: str | None = typer.Option(None, "--cell-line", help="Cell line for a Tahoe Parquet file"),
+    compound: list[str] | None = typer.Option(None, "--compound", help="Limit Tahoe import to these compounds"),
+    exposure_hours: float | None = typer.Option(None, "--exposure-hours", min=0, help="Documented Tahoe exposure"),
+    mapping: Path | None = typer.Option(None, "--mapping", exists=True, readable=True),
+    hgnc: Path | None = typer.Option(None, "--hgnc", exists=True, readable=True),
+    output: Path = typer.Option(..., "--output", "-o"),
+) -> None:
+    """Validate and pin a local set of measured RNA contrasts."""
+    from cellscreen.evidence import import_pack
+
+    try:
+        pack = import_pack(
+            reference, output, source=source, release=release, cell_line=cell_line,
+            compounds=compound, exposure_hours=exposure_hours, mapping=mapping, hgnc=hgnc,
+        )
+    except (OSError, KeyError, SyntaxError, TypeError, ValueError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"Imported {len(pack.profiles)} measured profiles to {output}")
+
+
+@evidence_app.command("compare")
+def evidence_compare_cmd(
+    run_dir: Path = typer.Argument(..., exists=True, file_okay=False),
+    evidence: list[Path] = typer.Option(..., "--evidence", exists=True, readable=True),
+    allow_mixed_provenance: bool = typer.Option(False, "--allow-mixed-provenance"),
+    as_json: bool = typer.Option(False, "--json", help="Print the comparison including per-gene changes"),
+) -> None:
+    """Compare saved predictions with local measured RNA profiles."""
+    from cellscreen.evidence import EVIDENCE_FILE, EvidencePack, compare_evidence
+
+    try:
+        packs = [EvidencePack.model_validate_json(path.read_bytes()) for path in evidence]
+        payload = compare_evidence(
+            RunStore(run_dir), packs, allow_mixed_provenance=allow_mixed_provenance,
+        )
+        generate_report(run_dir, allow_mixed_provenance=allow_mixed_provenance)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if as_json:
+        typer.echo(json.dumps(payload, allow_nan=False))
+    else:
+        typer.echo(f"Measured evidence saved to {run_dir / EVIDENCE_FILE}")
+
+
 @app.command("report")
 def report_cmd(
     run_dir: Path = typer.Argument(..., help="Run directory containing manifest.json + results.jsonl"),
@@ -834,7 +888,11 @@ def match_cmd(
 @app.command("eval")
 def eval_cmd(
     run_dirs: list[Path] = typer.Argument(..., help="One or more run directories containing validated predictions"),
-    truth: Path = typer.Option(..., "--truth", "-t", exists=True, readable=True, help="Measured truth JSON"),
+    truth: Path | None = typer.Option(None, "--truth", "-t", exists=True, readable=True),
+    measured_h5ad: Path | None = typer.Option(None, "--measured-h5ad", exists=True, readable=True),
+    control_h5ad: Path | None = typer.Option(None, "--control-h5ad", exists=True, readable=True),
+    mapping: Path | None = typer.Option(None, "--mapping", exists=True, readable=True),
+    hgnc: Path | None = typer.Option(None, "--hgnc", exists=True, readable=True),
     train: Path | None = typer.Option(
         None, "--train", exists=True, readable=True, help="Training-only JSON for disjoint Ridge baseline"
     ),
@@ -853,6 +911,40 @@ def eval_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
     """Run Section 4A Endpoint 2 measured held-out evaluation against identity, mean-shift, and Ridge."""
+    if (truth is None) == (measured_h5ad is None):
+        raise typer.BadParameter("Choose either --truth or --measured-h5ad.")
+    if measured_h5ad is not None:
+        if mapping is None or len(run_dirs) != 1:
+            raise typer.BadParameter("Measured AnnData requires --mapping and one run directory.")
+        if allow_single_dataset or exploratory:
+            raise typer.BadParameter("These benchmark options apply to --truth.")
+        from cellscreen.evidence import LAB_EVIDENCE_FILE, compare_evidence, write_evidence_json
+        from cellscreen.measured import load_lab_profiles
+
+        try:
+            store = RunStore(run_dirs[0])
+            dataset, pack = load_lab_profiles(
+                measured_h5ad, mapping, control_path=control_h5ad, hgnc_path=hgnc,
+            )
+            if dataset != store.load_manifest().dataset:
+                raise ValueError("The mapping assay must match the run dataset.")
+            payload = compare_evidence(
+                store, [pack], mode="lab_validation", allow_mixed_provenance=allow_mixed_provenance,
+                train_path=train,
+            )
+            if output is not None:
+                write_evidence_json(output, payload)
+            generate_report(store.run_dir, allow_mixed_provenance=allow_mixed_provenance)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if as_json:
+            typer.echo(json.dumps(payload, allow_nan=False))
+        else:
+            typer.echo(f"Measured comparisons saved to {store.run_dir / LAB_EVIDENCE_FILE}")
+        return
+    if mapping is not None or control_h5ad is not None or hgnc is not None:
+        raise typer.BadParameter("AnnData options require --measured-h5ad.")
+
     from cellscreen.eval import DEFAULT_ENDPOINT2_DATASETS, evaluate_run_against_truth
 
     is_exploratory_mode = bool(allow_single_dataset or exploratory)

@@ -103,3 +103,16 @@ runs/<run_id>/
 ├── HANDOFF.md            # Optional cross-agent summary (`cellscreen handoff --write`)
 └── .run.lock             # OS advisory flock (auto-released on crash/exit)
 ```
+
+## Measured evidence
+
+`cellscreen evidence import` pins a local public RNA reference. Compare one or
+more packs with `cellscreen evidence compare <run> --evidence <pack>`. The
+comparison and its source checksum are stored in `measured_evidence.json`.
+
+Use `cellscreen eval <run> --measured-h5ad <path> --mapping <path>` for paired lab
+measurements. Results go into `lab_validation.json`. The benchmark mode with
+`--truth` remains available for held-out evaluations. Cell lines, doses, and
+exposure times need to be checked when comparing assays. Use the
+[measured evidence guide](https://github.com/ayushgml/cellscreen/blob/main/docs/measured-evidence.md)
+for file formats and Python and R examples.

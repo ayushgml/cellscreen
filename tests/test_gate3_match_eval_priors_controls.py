@@ -355,7 +355,8 @@ def test_ws2_export_h5ad_preserves_masks_control_bioprep_and_rejects_mixed_gene_
         out_h5 = export_run_h5ad(run_dir, tmp_path / "out_real.h5ad", include_controls=True)
         reopened = real_ad.read_h5ad(out_h5)
         assert reopened.shape == (4, 4)
-        assert set(reopened.layers.keys()) == set(payload["layers"].keys())
+        # AnnData 0.13 also exposes X through layers[None]; only named layers are serialized.
+        assert {name for name in reopened.layers if name is not None} == set(payload["layers"])
         assert reopened.var["measured"].tolist() == [True, False, True, False]
         assert reopened.uns["cellscreen"]["run_id"] == "exp-run"
     else:

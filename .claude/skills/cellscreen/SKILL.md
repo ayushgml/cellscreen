@@ -51,6 +51,8 @@ raise it if needed). Pick the decoder (`dataset`) that matches the assay:
 ```bash
 uv run cellscreen match --signature <sig.json> runs/<run_id>
 uv run cellscreen eval runs/<tahoe> runs/<sciplex> --truth <truth.json> --train <train.json>
+uv run cellscreen evidence compare runs/<run_id> --evidence reference.json
+uv run cellscreen eval runs/<run_id> --measured-h5ad measured.h5ad --mapping mapping.json
 uv run cellscreen export-h5ad runs/<run_id> --output runs/<run_id>/screen.h5ad
 uv run cellscreen expand-panel runs/<base> --out runs/<panel> --cell-indices 0,1 --seeds 0,1,2,3,4 --temperature 0.7 --preflight
 uv run cellscreen stability runs/<panel> --json

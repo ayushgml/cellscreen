@@ -47,6 +47,10 @@ writes everything to a folder you can resume, share or open as an interactive re
   calibrate short-cap triage (`triage`), expand multi-context/multi-seed panels (`expand-panel`),
   evaluate sampling stability (`stability`) and signed prior-corrected epistasis (`epistasis`),
   and design randomized 24/96-well validation plates (`plate`).
+- **Compare with measured RNA.** Match predictions to local Tahoe and sci-Plex
+  references or import your own treated and vehicle-control AnnData. The offline
+  report links both comparisons to their source and includes gene-direction and
+  baseline scores. [Measured evidence guide](docs/measured-evidence.md)
 - **Agent skills included.** Run `cellscreen install-skills` to install bundled skills for
   Claude Code, Codex and Antigravity without cloning the repo.
 
@@ -144,7 +148,9 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 | `cellscreen report` | Rebuild `report.html` (including Decision Dossier if `plate_plan.json` exists) |
 | `cellscreen controls import` | Import `.h5ad`/CSV/JSON/Parquet controls into a portable `controls_pack.json` |
 | `cellscreen match` | Zero-LLM signature reversal (`sRGES`/linear) across runs with Szalai viability flags |
-| `cellscreen eval` | Held-out evaluation vs identity, mean-shift, and training-only Ridge baseline |
+| `cellscreen evidence import` | Pin local Tahoe and sci-Plex measurements for comparison |
+| `cellscreen evidence compare` | Match a saved run to public RNA measurements and refresh its report |
+| `cellscreen eval` | Evaluate measured AnnData or run the held-out JSON benchmark |
 | `cellscreen export-h5ad` | Export validated vectors and layers to AnnData `.h5ad` (`[anndata]` extra) |
 | `cellscreen triage` | Export Stage-1 `shortlist.json` or run stratified short-cap (`2048` vs `8192`) calibration |
 | `cellscreen expand-panel` | Expand a manifest across control cell indices and/or sampling seeds |

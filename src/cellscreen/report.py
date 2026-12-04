@@ -1229,6 +1229,7 @@ def render_report_html(
     expected_fingerprints: dict[str, str] | None = None,
     plate_plan: dict[str, Any] | None = None,
     plate_plan_warning: str | None = None,
+    evidence_section: str = "",
 ) -> str:
     """Render the complete standalone interactive HTML report string."""
     payload = _build_report_payload(
@@ -2067,6 +2068,7 @@ def render_report_html(
       </div>
     </section>
 
+    {evidence_section}
     {dossier_section}
 
     {error_section}
@@ -2825,6 +2827,8 @@ def generate_report(
                     plate_plan_obj = loaded_pp
                 else:
                     plate_plan_warning = pp_err or "Invalid or stale plate_plan.json."
+        from cellscreen.evidence import render_evidence
+
         html_content = render_report_html(
             manifest,
             ordered_records,
@@ -2833,6 +2837,7 @@ def generate_report(
             expected_fingerprints=eff_fps,
             plate_plan=plate_plan_obj,
             plate_plan_warning=plate_plan_warning,
+            evidence_section=render_evidence(store, ordered_records, manifest_sha_before),
         )
 
         target = Path(output_path).expanduser().resolve() if output_path else store.report_path

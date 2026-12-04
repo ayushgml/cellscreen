@@ -2,6 +2,17 @@
 
 All notable changes to CellScreen are documented in this file.
 
+## [0.3.0]
+
+- Import pinned Tahoe and sci-Plex RNA-response references and compare them with
+  saved predictions by drug, cell line, concentration, and exposure.
+- Validate local measured AnnData against predictions, using paired vehicle
+  controls and assay-specific pseudobulk normalization. Report gene direction,
+  rank agreement, and baseline comparisons.
+- Include measured evidence and lab measurements in offline HTML reports.
+  Keep full per-gene results and source provenance in run-folder sidecars.
+- Add Scanpy and Bioconductor examples for importing lab data and opening prediction exports.
+
 ## [0.2.0] — 2026-12-04
 
 Major translational oncology, integrity, and offline analysis upgrade over `0.1.0`.

@@ -268,6 +268,10 @@ uv run cellscreen match --signature resistance.json runs/<id>
 # 4. Evaluate held-out predictions against identity, mean-shift, and training-only Ridge
 uv run cellscreen eval runs/<tahoe> runs/<sciplex> --truth truth.json --train train.json
 
+# Compare a run against a pinned public evidence pack or matched lab AnnData.
+uv run cellscreen evidence compare runs/<id> --evidence reference.json
+uv run cellscreen eval runs/<id> --measured-h5ad measured.h5ad --mapping mapping.json
+
 # 5. Export AnnData .h5ad for scanpy / pertpy / cell-eval2 (requires `uv sync --extra anndata`)
 uv run cellscreen export-h5ad runs/<id> --output runs/<id>/screen.h5ad
 
@@ -313,3 +317,5 @@ must fit in `--max-model-len`. Raise it on a larger GPU.
 
 CellGemma predictions are statistical hypotheses for research. Validate them experimentally;
 they are not for clinical decisions.
+
+For input formats and Scanpy and Bioconductor workflows, see the [measured evidence guide](measured-evidence.md).

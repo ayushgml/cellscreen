@@ -957,43 +957,8 @@ def _is_mock_or_synthetic_identifier(value: str | None) -> bool:
     )
 
 
-def evaluate_run_against_truth(
-    run_dirs: str | Path | Sequence[str | Path],
-    truth_file: str | Path,
-    *,
-    train_file: str | Path | None = None,
-    signature: LinearSignature = DEFAULT_TARGET_SIGNATURE,
-    required_datasets: Sequence[str] | None = DEFAULT_ENDPOINT2_DATASETS,
-    allow_single_dataset: bool = False,
-    allow_mixed_provenance: bool = False,
-    truth_provenance_verified: bool | None = None,
-    n_bootstrap: int = BOOTSTRAP_DRAWS,
-    seed: int = BOOTSTRAP_SEED,
-) -> dict[str, Any]:
-    """Evaluate one or more run directories against held-out measured truth JSON under Section 4A Endpoint 2.
-
-    - Supports multiple run directories per dataset (never overwriting earlier runs), indexing
-      by `(dataset, run_id, item_id)`, rejecting ambiguous item matches and repeated predictions.
-    - Cross-checks truth `compound_id` and `cell_line` against manifest/record/controls-pack identity.
-    - Verifies truth gene identity (`genes` or `gene_order_sha256`), raw finiteness, strict bool
-      masks, and fails closed when a declared controls pack is missing the item's `cell_idx`.
-    - `overall_passed` ALWAYS requires independent PASS on BOTH `tahoe` and `sciplex`.
-    - `promotion_eligible` additionally requires canonical pinned Hallmark IFN-alpha signature,
-      all 3 SciPlex lines (`A549`, `K562`, `MCF7`) with >= 30 unique compounds, verified measured
-      truth provenance, prescribed bootstrap `(1000, seed=42)`, and real-weight (non-mock) runs.
-    """
-    dir_list = [run_dirs] if isinstance(run_dirs, (str, Path)) else list(run_dirs)
-    truth_raw = json.loads(Path(truth_file).expanduser().read_text(encoding="utf-8"))
-    truth_items = truth_raw.get("units", truth_raw) if isinstance(truth_raw, dict) else truth_raw
-    top_truth_genes = truth_raw.get("genes") if isinstance(truth_raw, dict) else None
-    top_truth_sha = truth_raw.get("gene_order_sha256") if isinstance(truth_raw, dict) else None
-    truth_prov_obj = truth_raw.get("provenance") if isinstance(truth_raw, dict) else None
-    eff_truth_prov_verified = (
-        bool(truth_provenance_verified)
-        if truth_provenance_verified is not None
-        else bool(isinstance(truth_prov_obj, dict) and truth_prov_obj.get("provenance_verified") is True)
-    )
-
+def load_training_units(train_file: str | Path | None) -> dict[str, list[TrainingUnit]]:
+    """Read the training-only JSON format accepted by the evaluation CLI."""
     train_by_dataset: dict[str, list[TrainingUnit]] = {}
     if train_file is not None:
         tr_raw = json.loads(Path(train_file).expanduser().read_text(encoding="utf-8"))
@@ -1033,6 +998,47 @@ def evaluate_run_against_truth(
                     ),
                 )
             )
+    return train_by_dataset
+
+
+def evaluate_run_against_truth(
+    run_dirs: str | Path | Sequence[str | Path],
+    truth_file: str | Path,
+    *,
+    train_file: str | Path | None = None,
+    signature: LinearSignature = DEFAULT_TARGET_SIGNATURE,
+    required_datasets: Sequence[str] | None = DEFAULT_ENDPOINT2_DATASETS,
+    allow_single_dataset: bool = False,
+    allow_mixed_provenance: bool = False,
+    truth_provenance_verified: bool | None = None,
+    n_bootstrap: int = BOOTSTRAP_DRAWS,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Evaluate one or more run directories against held-out measured truth JSON under Section 4A Endpoint 2.
+
+    - Supports multiple run directories per dataset (never overwriting earlier runs), indexing
+      by `(dataset, run_id, item_id)`, rejecting ambiguous item matches and repeated predictions.
+    - Cross-checks truth `compound_id` and `cell_line` against manifest/record/controls-pack identity.
+    - Verifies truth gene identity (`genes` or `gene_order_sha256`), raw finiteness, strict bool
+      masks, and fails closed when a declared controls pack is missing the item's `cell_idx`.
+    - `overall_passed` ALWAYS requires independent PASS on BOTH `tahoe` and `sciplex`.
+    - `promotion_eligible` additionally requires canonical pinned Hallmark IFN-alpha signature,
+      all 3 SciPlex lines (`A549`, `K562`, `MCF7`) with >= 30 unique compounds, verified measured
+      truth provenance, prescribed bootstrap `(1000, seed=42)`, and real-weight (non-mock) runs.
+    """
+    dir_list = [run_dirs] if isinstance(run_dirs, (str, Path)) else list(run_dirs)
+    truth_raw = json.loads(Path(truth_file).expanduser().read_text(encoding="utf-8"))
+    truth_items = truth_raw.get("units", truth_raw) if isinstance(truth_raw, dict) else truth_raw
+    top_truth_genes = truth_raw.get("genes") if isinstance(truth_raw, dict) else None
+    top_truth_sha = truth_raw.get("gene_order_sha256") if isinstance(truth_raw, dict) else None
+    truth_prov_obj = truth_raw.get("provenance") if isinstance(truth_raw, dict) else None
+    eff_truth_prov_verified = (
+        bool(truth_provenance_verified)
+        if truth_provenance_verified is not None
+        else bool(isinstance(truth_prov_obj, dict) and truth_prov_obj.get("provenance_verified") is True)
+    )
+
+    train_by_dataset = load_training_units(train_file)
 
     # Index ALL supplied runs per dataset (never overwrite earlier runs for the same dataset!)
     runs_by_ds: dict[str, list[tuple[RunStore, Any, dict[str, Any], dict[int, Any] | None]]] = {}
