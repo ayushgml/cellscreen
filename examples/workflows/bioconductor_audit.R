@@ -18,8 +18,9 @@ stopifnot(system2("cellscreen", c("export-h5ad", shQuote(args[3]), "-o", shQuote
 
 pred <- read_h5ad(args[4], as = "InMemoryAnnData")
 sce <- pred$as_SingleCellExperiment(x_mapping = "predicted_expression")
-seurat <- pred$as_Seurat(assay_name = "RNA", x_mapping = "data", layers_mapping = FALSE)
 x <- assay(sce, "predicted_expression")
+seurat_assay <- CreateAssay5Object(data = x)
+seurat <- CreateSeuratObject(counts = seurat_assay, assay = "RNA", meta.data = as.data.frame(colData(sce)))
 p <- assay(sce, "predicted_expr")
 c <- assay(sce, "ctrl_expr")
 d <- assay(sce, "predicted_lfc")

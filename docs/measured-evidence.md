@@ -61,6 +61,15 @@ cellscreen export-h5ad runs/<run> --output predictions.h5ad
 ```
 
 - [Scanpy workflow](../examples/workflows/scanpy_audit.py) imports lab measurements, validates the exported contrast, and shows the AnnData fields used by [pertpy](https://pertpy.scverse.org/en/stable/quickstart.html).
-- [Bioconductor workflow](../examples/workflows/bioconductor_audit.R) round-trips the measured input through [anndataR](https://anndatar.scverse.org/), then reads and checks predictions in SingleCellExperiment and SeuratObject. Predictions are available as normalized expression and named contrast layers.
+- [Bioconductor workflow](../examples/workflows/bioconductor_audit.R) round-trips the measured input through [anndataR](https://anndatar.scverse.org/), then reads and checks predictions in SingleCellExperiment and a Seurat object. The R example needs the free Bioconductor `anndataR`, `rhdf5`, and `SingleCellExperiment` packages and the CRAN `SeuratObject` package. Predictions are available as normalized expression and named contrast layers.
 
 The upstream datasets retain their own terms. Keep large source data and private lab measurements in local storage. Cite the originating dataset when sharing analysis results.
+
+
+## Multi-cancer demo panels
+
+The [v0.3.0 panel specification](../examples/workflows/v030-panels.json) lists 24
+Tahoe conditions across six lines and 12 replicated sci-Plex conditions across
+three lines. For Tahoe, take vehicle measurements from the same plate and line
+as the listed treatment sample. For sci-Plex, use the human gene features and
+retain the original preparation labels when matching vehicle controls.

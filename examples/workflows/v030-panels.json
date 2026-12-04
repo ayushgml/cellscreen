@@ -1,0 +1,50 @@
+{
+  "sampling": {
+    "seed": 42,
+    "max_new_tokens": 8192,
+    "temperature": 0.7,
+    "quantization": "ple_q8"
+  },
+  "panels": [
+    {
+      "dataset": "tahoe",
+      "reference": "https://storage.googleapis.com/arc-institute-virtual-cell-atlas/tahoe100M/2025-02-25/README.md",
+      "release": "2025-02-25",
+      "exposure_hours": 24,
+      "cell_lines": {
+        "A549": "CVCL_0023",
+        "NCI-H460": "CVCL_0459",
+        "BT-474": "CVCL_0179",
+        "HT-29": "CVCL_0320",
+        "SK-MEL-2": "CVCL_0069",
+        "PANC-1": "CVCL_0480"
+      },
+      "treatments": [
+        {"drug": "Paclitaxel", "dose_um": 0.05, "plate": 1, "sample": "smp_1527"},
+        {"drug": "Trametinib", "dose_um": 0.05, "plate": 1, "sample": "smp_1529"},
+        {"drug": "Bortezomib", "dose_um": 0.05, "plate": 1, "sample": "smp_1555"},
+        {"drug": "Panobinostat", "dose_um": 0.05, "plate": 10, "sample": "smp_2450"}
+      ],
+      "vehicle": "DMSO_TF"
+    },
+    {
+      "dataset": "sciplex",
+      "reference": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM4150378",
+      "release": "GSM4150378",
+      "exposure_hours": 24,
+      "cell_lines": {
+        "A549": "CVCL_0023",
+        "MCF7": "CVCL_0031",
+        "K562": "CVCL_0004"
+      },
+      "treatments": [
+        {"drug": "Bosutinib", "dose_um": 0.1, "catalog_number": "S1014"},
+        {"drug": "Dasatinib", "dose_um": 0.1, "catalog_number": "S1021"},
+        {"drug": "Panobinostat", "dose_um": 0.1, "catalog_number": "S1030"},
+        {"drug": "Trametinib", "dose_um": 0.1, "catalog_number": "S2673"}
+      ],
+      "vehicle": "S0000",
+      "replicate_labels": ["rep1", "rep2"]
+    }
+  ]
+}
