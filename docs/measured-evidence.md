@@ -74,6 +74,9 @@ three lines. For Tahoe, take vehicle measurements from the same plate and line
 as the listed treatment sample. For sci-Plex, use the human gene features and
 retain the original preparation labels when matching vehicle controls.
 
+The release panel used the real PLE-Q8 CellGemma checkpoint on Apple Silicon.
+The results list prediction and baseline scores for all 36 conditions.
+[Validation results](validation-v0.3.0.md)
 
 From the repository, audit the completed run folders with
 `uv run python scripts/audit_evidence_panel.py --require-complete`. It verifies the

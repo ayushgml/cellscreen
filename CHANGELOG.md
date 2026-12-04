@@ -2,7 +2,7 @@
 
 All notable changes to CellScreen are documented in this file.
 
-## [0.3.0]
+## [0.3.0] — 2026-12-04
 
 - Import pinned Tahoe and sci-Plex RNA-response references and compare them with
   saved predictions by drug, cell line, concentration, and exposure.
@@ -12,6 +12,8 @@ All notable changes to CellScreen are documented in this file.
 - Include measured evidence and lab measurements in offline HTML reports.
   Keep full per-gene results and source provenance in run-folder sidecars.
 - Add Scanpy and Bioconductor examples for importing lab data and opening prediction exports.
+- Publish measured comparisons for 36 CellGemma conditions across six drugs,
+  eight cell lines, and six cancer types. [Validation results](docs/validation-v0.3.0.md)
 
 ## [0.2.0] — 2026-12-04
 
