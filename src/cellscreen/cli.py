@@ -823,6 +823,66 @@ def controls_import_cmd(
         )
 
 
+@app.command("combinations")
+def combinations_cmd(
+    measurements: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    source: str = typer.Option(..., "--source", help="emerald-bay or nci-almanac."),
+    release: str = typer.Option(..., "--release", help="Pinned study revision."),
+    drug_a: str = typer.Option(..., "--drug-a"),
+    drug_b: str = typer.Option(..., "--drug-b"),
+    cell_lines: list[str] | None = typer.Option(None, "--cell-line", help="Source cell line (repeatable)."),
+    cell_metadata: Path | None = typer.Option(None, "--cell-metadata", exists=True, dir_okay=False),
+    compound_names: Path | None = typer.Option(None, "--compound-names", exists=True, dir_okay=False),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Write the full JSON comparison."),
+    html_output: Path | None = typer.Option(None, "--html", help="Write an offline HTML comparison."),
+    csv_output: Path | None = typer.Option(None, "--csv", help="Write the measured comparisons as CSV."),
+    as_json: bool = typer.Option(False, "--json", help="Print the full comparison to stdout."),
+) -> None:
+    """Compare a measured drug pair against both observed exact-dose single drugs."""
+    from zipfile import BadZipFile
+
+    from cellscreen.combinations import combinations_csv, combinations_html, compare_combinations
+    from cellscreen.evidence import (
+        same_evidence_destination,
+        validate_evidence_destination,
+        write_evidence_json,
+        write_evidence_text,
+    )
+
+    if source not in ("emerald-bay", "nci-almanac"):
+        raise typer.BadParameter("Combination source must be emerald-bay or nci-almanac.")
+    inputs = (measurements, cell_metadata, compound_names)
+    try:
+        targets = [
+            validate_evidence_destination(path, mode="combinations", inputs=inputs)
+            if path is not None else None
+            for path in (output, html_output, csv_output)
+        ]
+        files = [path for path in targets if path is not None]
+        if any(same_evidence_destination(a, b) for idx, a in enumerate(files) for b in files[:idx]):
+            raise ValueError("Use a distinct file for each combination output format.")
+        result = compare_combinations(
+            measurements, source=source, drugs=(drug_a, drug_b), release=release,  # type: ignore[arg-type]
+            cell_lines=cell_lines, cell_metadata=cell_metadata, compound_names=compound_names,
+        )
+        json_path, html_path, csv_path = targets
+        if json_path is not None:
+            write_evidence_json(json_path, result)
+        if html_path is not None:
+            write_evidence_text(html_path, combinations_html(result), mode="combinations")
+        if csv_path is not None:
+            write_evidence_text(csv_path, combinations_csv(result), mode="combinations")
+    except (BadZipFile, OSError, SyntaxError, TypeError, KeyError, ValueError, OverflowError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        typer.echo(
+            f"{len(result['comparisons'])} observed pairs, "
+            f"{result['complete_comparisons']} with both exact-dose single arms."
+        )
+
+
 @app.command("response")
 def response_cmd(
     drug: list[str] = typer.Option(..., "--drug", help="Drug name to compare (repeatable)."),
@@ -1454,6 +1514,37 @@ def epistasis_cmd(
                 f"L2(Delta_corr)={inter['l2_delta_corrected']:.4f}, "
                 f"any_arm_at_cap={inter['any_arm_at_token_cap']}"
             )
+
+
+@app.command("plate-read")
+def plate_read_cmd(
+    run_dir: Path = typer.Argument(..., help="Run with its saved plate plan and map."),
+    readings: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    reader_format: str = typer.Option("long", "--format", help="CSV layout: long or matrix."),
+    well_column: str = typer.Option("well", "--well-column", help="Well column in a long CSV."),
+    signal_column: str = typer.Option("signal", "--signal-column", help="Signal column in a long CSV."),
+    as_json: bool = typer.Option(False, "--json", help="Print the full plate result."),
+) -> None:
+    """Import plate-reader measurements and refresh the saved run report."""
+    from cellscreen.plate_readings import import_plate_readings
+
+    if reader_format not in ("long", "matrix"):
+        raise typer.BadParameter("Reader format must be long or matrix.")
+    try:
+        result = import_plate_readings(
+            RunStore(run_dir), readings, reader_format=reader_format,  # type: ignore[arg-type]
+            well_column=well_column, signal_column=signal_column,
+        )
+        generate_report(run_dir)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if as_json:
+        typer.echo(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        typer.echo(
+            f"Imported {len(result['candidates'])} candidates with "
+            f"{len(result['missing_wells'])} missing candidate or control wells."
+        )
 
 
 @app.command("plate")

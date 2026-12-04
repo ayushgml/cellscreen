@@ -41,6 +41,7 @@ from cellscreen.store import (
 
 EVIDENCE_FILE = "measured_evidence.json"
 LAB_EVIDENCE_FILE = "lab_validation.json"
+PLATE_RESULTS_FILE = "plate_results.json"
 SOURCE_URLS = {
     "tahoe": "https://huggingface.co/datasets/tahoebio/Tahoe-100M",
     "sciplex": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE139944",
@@ -213,6 +214,7 @@ def validate_evidence_destination(
         reserved = {
             store.run_dir / EVIDENCE_FILE: "evidence",
             store.run_dir / LAB_EVIDENCE_FILE: "lab_validation",
+            store.run_dir / PLATE_RESULTS_FILE: "plate_results",
             store.run_dir / _preview_filename(EVIDENCE_FILE): "evidence",
             store.run_dir / _preview_filename(LAB_EVIDENCE_FILE): "lab_validation",
         }

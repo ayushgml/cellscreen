@@ -55,6 +55,10 @@ writes everything to a folder you can resume, share or open as an interactive re
   with DepMap mutation and dependency context. Search local LINCS references
   for similar RNA responses and see the genes behind each match.
   [Drug response and LINCS guide](docs/drug-response.md)
+- **Check drug pairs and plate results.** Compare measured EmeraldBay and
+  NCI ALMANAC pairs with their exact-dose single arms, then import your
+  own plate-reader measurements into a saved screen.
+  [Combination and plate reader guide](docs/combinations-and-plates.md)
 - **Agent skills included.** Run `cellscreen install-skills` to install bundled skills for
   Claude Code, Codex and Antigravity without cloning the repo.
 

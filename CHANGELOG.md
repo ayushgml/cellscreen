@@ -2,6 +2,16 @@
 
 All notable changes to CellScreen are documented in this file.
 
+## [0.5.0] — 2026-12-05
+
+- Compare measured drug combinations with both exact-dose single agents
+  using local EmeraldBay and NCI ALMANAC data.
+- Import long or grid plate-reader CSVs against verified saved layouts.
+  Show control quality, technical replicate agreement and candidate
+  readouts in the run report.
+- Verify the combination and plate workflows across several cancer models.
+  [Validation results](docs/validation-v0.5.0.md)
+
 ## [0.4.0] — 2026-12-04
 
 - Compare observed PRISM and GDSC2 dose responses across cell lines with
