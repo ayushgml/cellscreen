@@ -162,6 +162,26 @@ class EvidencePack(BaseModel):
         return self
 
 
+def _same_existing_path(left: Path, right: Path) -> bool:
+    try:
+        return left.samefile(right)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def same_evidence_destination(left: Path, right: Path) -> bool:
+    """Compare normalized paths, including aliases on case-insensitive volumes."""
+    if left == right or _same_existing_path(left, right):
+        return True
+    if str(left).casefold() != str(right).casefold():
+        return False
+    for parent in left.parents:
+        alternate = parent.name.swapcase()
+        if alternate != parent.name and parent.is_dir():
+            return _same_existing_path(parent, parent.with_name(alternate))
+    return False
+
+
 def validate_evidence_destination(
     path: Path, *, mode: str | None = None, inputs: tuple[Path | None, ...] = (),
 ) -> Path:
@@ -170,7 +190,10 @@ def validate_evidence_destination(
     if path.is_symlink():
         raise ValueError(f"Evidence output cannot be a symlink: {path}.")
     target = path.parent.resolve() / path.name
-    if any(target == source.expanduser().resolve() for source in inputs if source is not None):
+    if any(
+        same_evidence_destination(target, source.expanduser().resolve())
+        for source in inputs if source is not None
+    ):
         raise ValueError(f"Evidence output is a protected input file: {path}.")
     for parent in target.parents:
         store = RunStore(parent)
@@ -181,9 +204,11 @@ def validate_evidence_destination(
             store.analysis_path, store.telemetry_path, store.run_dir / "plate_map.csv",
             store.run_dir / "plate_plan.json", store.run_dir / "shortlist.json",
         }
-        if target.is_relative_to(store.vectors_dir) or target in protected:
+        if (any(same_evidence_destination(ancestor, store.vectors_dir) for ancestor in target.parents)
+                or any(same_evidence_destination(target, file) for file in protected)):
             raise ValueError(f"Evidence output would replace a protected run file: {path}.")
-        if target == store.resolve_controls_pack_path(store.load_manifest()):
+        controls = store.resolve_controls_pack_path(store.load_manifest())
+        if controls is not None and same_evidence_destination(target, controls):
             raise ValueError(f"Evidence output would replace a protected controls pack: {path}.")
         reserved = {
             store.run_dir / EVIDENCE_FILE: "evidence",
@@ -191,8 +216,9 @@ def validate_evidence_destination(
             store.run_dir / _preview_filename(EVIDENCE_FILE): "evidence",
             store.run_dir / _preview_filename(LAB_EVIDENCE_FILE): "lab_validation",
         }
-        if target in reserved and mode != reserved[target]:
-            raise ValueError(f"Evidence output is reserved for {reserved[target]}: {path}.")
+        for file, expected_mode in reserved.items():
+            if mode != expected_mode and same_evidence_destination(target, file):
+                raise ValueError(f"Evidence output is reserved for {expected_mode}: {path}.")
         break
     return target
 

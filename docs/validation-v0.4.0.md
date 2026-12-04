@@ -21,9 +21,12 @@ vorinostat. The joined DepMap context contained 11 mutation calls and 28
 available gene effects for BRAF, KRAS, MAP2K1 and TP53. Both R and pandas
 read all 841 points from the CSV.
 
-The tested GDSC2 file reports a four-day duration for these curves. The
-report uses the recorded 96-hour duration. PRISM exposure is unknown in
-the imported tables.
+The tested GDSC2 file records a four-day raw duration. Its timestamp interval
+starts near seeding, while Sanger's GDSC2 protocol describes dosing after
+24 hours and measuring after 72 hours of exposure. The report preserves
+the raw duration and leaves per-curve drug exposure unknown. PRISM exposure
+is also unknown in the imported tables.
+[GDSC2 assay protocol](https://depmap.sanger.ac.uk/documentation/datasets/drug-sensitivity/)
 
 ## LINCS matching
 

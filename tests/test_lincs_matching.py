@@ -94,6 +94,33 @@ def test_lincs_rejects_path_escape_and_unrankable_queries(tmp_path):
         import_sigcom(meta, directory, annotations, release="SigCom LINCS 2021")
 
 
+def test_same_line_matches_a_name_outside_the_bundled_aliases(tmp_path):
+    meta, directory, annotations = _sigcom_collection(tmp_path)
+    records = json.loads(meta.read_bytes())
+    records[1]["meta"]["cell_line"] = "VCAP"
+    meta.write_text(json.dumps(records))
+    reference = import_sigcom(meta, directory, annotations, release="SigCom LINCS 2021")
+    result = rank_lincs(
+        reference, {"A": 3, "B": 4, "C": 6},
+        cell_line="CVCL_2235", cell_line_name="VCaP", same_cell_line=True, min_genes=3,
+    )
+    assert [hit["compound"] for hit in result["hits"]] == ["panobinostat"]
+
+
+def test_lincs_excludes_a_query_alias_by_its_pubchem_id(tmp_path):
+    meta, directory, annotations = _sigcom_collection(tmp_path)
+    rows = json.loads(meta.read_bytes())
+    rows[2]["meta"]["pubchem_id"] = 36314
+    meta.write_text(json.dumps(rows))
+    reference = import_sigcom(meta, directory, annotations, release="SigCom LINCS 2021")
+    assert reference.profiles[2].pubchem_id == 36314
+    result = rank_lincs(
+        reference, {"A": 4, "B": 3, "C": 2, "D": 1},
+        compound="Taxol", compound_id="pubchem:36314", min_genes=3,
+    )
+    assert "paclitaxel" not in {hit["compound"] for hit in result["hits"]}
+
+
 def test_lincs_cli_matches_a_saved_run_and_protects_the_manifest(tmp_path):
     meta, directory, annotations = _sigcom_collection(tmp_path)
     store = make_run(tmp_path / "run")

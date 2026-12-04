@@ -42,10 +42,12 @@ contained no matching calls.
   using `2 ** log2_fold_change`. Keep compound IDs and screen IDs, and omit
   model rows marked as failing STR authentication. The input does not carry
   a per-point replicate count or exposure duration, so these are unknown.
-- **GDSC2.** Use single-agent treatment wells, normalized by the median blank
+- **GDSC2.** Use single-agent library wells, normalized by the median blank
   and DMSO control on the same plate. Take the median within each plate and
-  weight plates equally at each dose. Preserve assay duration and compound
-  IDs. Exclude plates with missing or invalid controls and keep the count in
+  weight plates equally at each dose. Preserve the raw assay duration and
+  compound IDs. Sanger reports 72 hours of drug exposure in its GDSC2 protocol.
+  The raw duration field is described separately in the validation note.
+  Exclude plates with missing or invalid controls and keep the count in
   JSON. The report plots observed points. The assay documentation describes
   Sanger's fitted IC50 and AUC as a separate analysis.
   [Sanger drug sensitivity documentation](https://depmap.sanger.ac.uk/documentation/datasets/drug-sensitivity/)
@@ -73,7 +75,9 @@ cellscreen lincs import metadata.json --profiles signatures \
   --landmarks GSE92742_Broad_LINCS_gene_info.txt.gz \
   --release 'SigCom LINCS Chemical Perturbations 2021' --output lincs.json
 
-cellscreen match runs/<run> --lincs lincs.json --item-id <item-id> \
+run_dir=runs/tahoe-pilot
+item_id='paste-item-id-here'
+cellscreen match "$run_dir" --lincs lincs.json --item-id "$item_id" \
   --same-cell-line --output lincs-matches.json
 ```
 

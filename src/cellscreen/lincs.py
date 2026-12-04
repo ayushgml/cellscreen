@@ -20,7 +20,7 @@ from cellscreen.analytics import (
     parse_concentration_string,
 )
 from cellscreen.eval import average_ranks
-from cellscreen.evidence import cell_key, compound_key
+from cellscreen.evidence import cell_key, compound_identity, compound_key
 from cellscreen.store import RunStore, compute_file_sha256
 
 _DIGEST = r"^[0-9a-f]{64}$"
@@ -33,6 +33,7 @@ class LincsProfile(BaseModel):
     id: str = Field(min_length=1)
     signature_id: str = Field(min_length=1)
     compound: str = Field(min_length=1)
+    pubchem_id: int | None = Field(default=None, gt=0)
     cell_line: str = Field(min_length=1)
     dose_um: float = Field(gt=0)
     exposure_hours: float = Field(gt=0)
@@ -123,9 +124,11 @@ def import_sigcom(
         values = _read_coefficients(src, landmark_symbols)
         intersection.intersection_update(values)
         sha256 = compute_file_sha256(src)
+        pubchem_text = str(meta.get("pubchem_id") or "").strip()
         pending.append(({
             "id": entry["id"], "signature_id": meta["cmap_id"],
             "compound": meta["pert_name"], "cell_line": meta["cell_line"],
+            "pubchem_id": (int(pubchem_text) or None) if pubchem_text.isdecimal() else None,
             "dose_um": normalize_dose_to_um(*dose), "exposure_hours": float(hours.group(1)),
             "source_url": meta.get("persistent_id"), "input_sha256": sha256,
             "metadata_hash_matches": sha256 == meta["sha256"] if meta.get("sha256") else None,
@@ -148,16 +151,24 @@ def _unit_ranks(values: np.ndarray) -> np.ndarray | None:
     return centered / norm if norm else None
 
 
+def _compound_keys(name: str, declared_id: str | None) -> set[str]:
+    return {compound_key(name), compound_identity(name, declared_id)}
+
+
 def rank_lincs(
     reference: LincsReference, query: dict[str, float], *,
-    compound: str | None = None, cell_line: str | None = None, same_cell_line: bool = False,
+    compound: str | None = None, compound_id: str | None = None,
+    cell_line: str | None = None, cell_line_name: str | None = None,
+    same_cell_line: bool = False,
     min_genes: int = 50, limit: int = 20,
 ) -> dict[str, Any]:
     """Rank signatures on one shared set of directly measured landmark genes."""
-    key = cell_key(cell_line) if cell_line else None
-    if same_cell_line and key is None:
+    query_keys = {cell_key(value) for value in (cell_line, cell_line_name) if value}
+    if len({key for key in query_keys if key.startswith("CVCL_")}) > 1:
+        raise ValueError("Conflicting query cell line identities for LINCS matching.")
+    if same_cell_line and not query_keys:
         raise ValueError("Same-cell-line LINCS matching requires a known query cell line.")
-    canonical_compound = compound_key(compound) if compound else None
+    query_compounds = _compound_keys(compound, compound_id) if compound else set()
     indices = [i for i, gene in enumerate(reference.genes) if gene in query]
     if len(indices) < min_genes:
         raise ValueError(f"Only {len(indices)} shared measured landmark genes. Need {min_genes}.")
@@ -170,9 +181,10 @@ def rank_lincs(
     scores: list[tuple[float, LincsProfile]] = []
     skipped = 0
     for profile in reference.profiles:
-        if canonical_compound == compound_key(profile.compound):
+        profile_id = f"pubchem:{profile.pubchem_id}" if profile.pubchem_id is not None else None
+        if query_compounds & _compound_keys(profile.compound, profile_id):
             continue
-        if same_cell_line and key != cell_key(profile.cell_line):
+        if same_cell_line and cell_key(profile.cell_line) not in query_keys:
             continue
         ranks = _unit_ranks(np.asarray(profile.values, dtype=np.float64)[indices])
         if ranks is None:
@@ -191,7 +203,7 @@ def rank_lincs(
         )
         hits.append({
             **profile.model_dump(exclude={"values"}),
-            "same_cell_line": key == cell_key(profile.cell_line) if key is not None else None,
+            "same_cell_line": cell_key(profile.cell_line) in query_keys if query_keys else None,
             "spearman": score,
             "genes": [
                 {"symbol": reference.genes[indices[i]], "query_change": float(query_values[i]),
@@ -229,12 +241,18 @@ def match_lincs_run(
             raise ValueError(f"No verified prediction vectors for {item_id}.")
         control_cells = store.load_controls_pack_cells(manifest)
         control = control_cells.get(record.cell_idx) if control_cells is not None else None
-        query_cell = record.cell_line_id or record.cell_line
-        if control is not None:
-            control_cell = control.cell_line_id or control.cell_line
-            if query_cell and control_cell and cell_key(query_cell) != cell_key(control_cell):
-                raise ValueError(f"Conflicting recorded and control cell lines for {item_id}.")
-            query_cell = control_cell or query_cell
+        control_id = control.cell_line_id if control is not None else None
+        control_name = control.cell_line if control is not None else None
+        query_id = control_id or record.cell_line_id
+        query_name = record.cell_line or control_name
+        identities = {
+            cell_key(value) for value in (record.cell_line_id, record.cell_line, control_id, control_name)
+            if value
+        }
+        if len({key for key in identities if key.startswith("CVCL_")}) > 1:
+            raise ValueError(f"Conflicting recorded and control cell lines for {item_id}.")
+        if control_id and record.cell_line_id and cell_key(control_id) != cell_key(record.cell_line_id):
+            raise ValueError(f"Conflicting recorded and control cell line IDs for {item_id}.")
         genes = vectors["genes"]
         changes = vectors["predicted_expr"].astype(np.float64) - vectors["ctrl_expr"]
         measured_genes = set(genes)
@@ -249,14 +267,18 @@ def match_lincs_run(
         }
         dose = _resolve_spec_dose_um(spec)
         exposure = _validate_exposure_hours(spec.metadata.get("exposure_hours"))
+    compound_id = spec.metadata.get("compound_id")
     scores = rank_lincs(
-        reference, query, compound=spec.drug_name, cell_line=query_cell,
+        reference, query, compound=spec.drug_name, compound_id=str(compound_id) if compound_id else None,
+        cell_line=query_id, cell_line_name=query_name,
         same_cell_line=same_cell_line, min_genes=min_genes, limit=limit,
     )
     return {
         "mode": "lincs", "query": {
             "run_id": manifest.run_id, "item_id": item_id, "compound": spec.drug_name,
-            "cell_line": query_cell, "contrast": "predicted_minus_control",
+            "compound_id": compound_id,
+            "cell_line": query_id or query_name, "cell_line_name": query_name,
+            "contrast": "predicted_minus_control",
             "dose_um": dose, "exposure_hours": exposure,
             "vector_sha256": record.vector_sha256, "finish_reason": record.finish_reason,
         },

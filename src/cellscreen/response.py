@@ -167,10 +167,9 @@ def _read_gdsc(
             line = first["CELL_LINE_NAME"]
             model_id = first["SANGER_MODEL_ID"]
             cosmic = first["COSMIC_ID"]
-            candidates = (
-                crosswalk.get(("SANGER_MODEL_ID", model_id), set())
-                | crosswalk.get(("COSMIC_ID", cosmic), set())
-            )
+            by_sanger = crosswalk.get(("SANGER_MODEL_ID", model_id), set())
+            by_cosmic = crosswalk.get(("COSMIC_ID", cosmic), set())
+            candidates = by_sanger & by_cosmic if by_sanger and by_cosmic else by_sanger | by_cosmic
             model = next(iter(candidates)) if len(candidates) == 1 else None
             if not _included(lines, line, model):
                 continue
@@ -229,7 +228,7 @@ def _read_gdsc(
             "cosmic_id": cosmic, "cell_line": line,
             "cell_line_id": model.cellosaurus_id if model else None,
             "depmap_model_id": model.model_id if model else None,
-            "assay": assay, "exposure_hours": hours,
+            "assay": assay, "assay_duration_hours": hours, "exposure_hours": None,
             "points": [
                 {"dose_um": dose, "relative_viability": median(values), "observations": len(values)}
                 for dose, values in sorted(points.items())
@@ -366,10 +365,13 @@ def response_html(result: dict[str, Any]) -> str:
             escape(f'{gene} {variant["protein_change"] or variant["consequence"] or "variant"}')
             for gene, items in context.get("mutations", {}).items() for variant in items
         )
-        hours = curve["exposure_hours"]
-        timing = f"{hours:g} h" if hours is not None else "Unknown exposure"
+        duration = curve.get("assay_duration_hours")
+        timing = f"{duration:g} h assay duration" if duration is not None else "Unknown exposure"
         source = escape(f'{curve["source"]} {curve["release"]} · {curve["assay"]}')
-        experiment = escape(f'{curve["source_compound_id"]} · {curve["source_model_id"]}')
+        experiment = escape(" · ".join(
+            curve[field] for field in ("source_compound_id", "source_model_id", "screen")
+            if curve.get(field)
+        ))
         observed = ", ".join(
             f'{point["dose_um"]:g} µM {point["relative_viability"]:.1%}' for point in curve["points"]
         )
@@ -409,7 +411,7 @@ def response_csv(result: dict[str, Any]) -> str:
     """Export one observed point per row for spreadsheets, Python, or R."""
     curve_fields = (
         "source", "release", "compound", "source_compound_id", "cell_line", "cell_line_id",
-        "depmap_model_id", "source_model_id", "assay", "exposure_hours", "screen",
+        "depmap_model_id", "source_model_id", "assay", "assay_duration_hours", "exposure_hours", "screen",
     )
     point_fields = ("dose_um", "relative_viability", "observations", "log2_fold_change")
     lines = [",".join((*curve_fields, *point_fields))]

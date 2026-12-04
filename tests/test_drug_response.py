@@ -27,6 +27,7 @@ def test_response_pairs_points_with_depmap_and_keeps_assays_distinct(tmp_path):
         "ModelID,CellLineName,RRID,SangerModelID,COSMICID,OncotreeLineage\n"
         "ACH-000681,A549,CVCL_0023,SIDM00903,905949,Lung\n"
         "ACH-000019,MCF7,CVCL_0031,SIDM00721,905946,Breast\n"
+        "ACH-999999,Other,CVCL_9999,SIDM00903,999001,Lung\n"
     ))
     effects = _csv(tmp_path, "CRISPRGeneEffect.csv", (
         ",EGFR (1956),BRAF (673)\nACH-000681,-0.91,-0.11\nACH-000019,-0.25,NA\n"
@@ -71,7 +72,8 @@ def test_response_pairs_points_with_depmap_and_keeps_assays_distinct(tmp_path):
     assert [p["relative_viability"] for p in prism["points"]] == [0.5, 0.25]
     assert [p["relative_viability"] for p in gdsc["points"]] == [0.8, 0.5]
     assert gdsc["points"][1]["observations"] == 1
-    assert gdsc["exposure_hours"] == 72
+    assert gdsc["assay_duration_hours"] == 72
+    assert gdsc["exposure_hours"] is None
     assert curves["gdsc2", "MCF7"]["points"][0]["relative_viability"] == 0.25
     context = result["depmap"]["models"]
     assert context["ACH-000681"]["gene_effects"]["EGFR"] == pytest.approx(-0.91)
@@ -80,6 +82,7 @@ def test_response_pairs_points_with_depmap_and_keeps_assays_distinct(tmp_path):
     assert context["ACH-000019"]["mutations"].get("EGFR") is None
     assert "trametinib" in response_html(result)
     assert "p.Example" in response_html(result)
+    assert "screen-1" in response_html(result)
     assert len(list(csv.DictReader(io.StringIO(response_csv(result))))) == 5
     result["curves"][0]["compound"] = "=<script>alert(1)</script>"
     assert "<script>" not in response_html(result)

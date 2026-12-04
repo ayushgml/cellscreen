@@ -6,10 +6,29 @@ import pytest
 from typer.testing import CliRunner
 
 from cellscreen.cli import app
+from cellscreen.evidence import validate_evidence_destination
 from cellscreen.schemas import PerturbationSpec, RunManifest, ScreenResultRecord
 from cellscreen.store import RunStore
 
 runner = CliRunner()
+
+
+def test_evidence_output_rejects_filesystem_aliases(tmp_path: Path) -> None:
+    store = make_run(tmp_path / "run")
+    input_path = tmp_path / "data.json"
+    input_path.write_text("{}")
+    alias = tmp_path / "data-copy.json"
+    alias.hardlink_to(input_path)
+    with pytest.raises(ValueError, match="protected input"):
+        validate_evidence_destination(alias, inputs=(input_path,))
+    manifest_alias = store.run_dir / "MANIFEST.JSON"
+    if manifest_alias.exists() and manifest_alias.samefile(store.manifest_path):
+        with pytest.raises(ValueError, match="protected run file"):
+            validate_evidence_destination(manifest_alias)
+        with pytest.raises(ValueError, match="protected run file"):
+            validate_evidence_destination(store.run_dir / "VECTORS" / "replacement.npz")
+        with pytest.raises(ValueError, match="protected run file"):
+            validate_evidence_destination(store.run_dir / "REPORT.HTML")
 
 
 def make_run(

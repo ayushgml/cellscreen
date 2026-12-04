@@ -845,6 +845,7 @@ def response_cmd(
 ) -> None:
     """Compare measured drug viability across cell lines with local DepMap context."""
     from cellscreen.evidence import (
+        same_evidence_destination,
         validate_evidence_destination,
         write_evidence_json,
         write_evidence_text,
@@ -876,7 +877,7 @@ def response_cmd(
             for path in (output, html_path, csv_path)
         ]
         files = [path for path in destinations if path is not None]
-        if len(files) != len(set(files)):
+        if any(same_evidence_destination(a, b) for idx, a in enumerate(files) for b in files[:idx]):
             raise ValueError("Use a distinct file for each response output format.")
         report = compare_responses(
             drug, depmap=DepMapInput(models, depmap_release, mutations, gene_effects),
