@@ -23,12 +23,15 @@ def test_almanac_keeps_same_plate_same_sample_pairs_and_native_units(tmp_path):
         "P2,1,4,Lung,A549/ATCC,100,2,1,1e-7,M,,,0,,,75,,,Y",
         "P2,1,4,Lung,A549/ATCC,200,8,1,.5,u,,,0,,,80,,,Y",
         "P2,1,4,Lung,A549/ATCC,100,1,1,1e-7,M,,,0,,,0,,,N",
+        "P3,1,4,Lung,A549/ATCC,100,,1,1e-7,M,200,8,2,.5,u,10,70,60,Y",
+        "P3,1,4,Lung,A549/ATCC,100,,1,1e-7,M,,,0,,,75,,,Y",
+        "P3,1,4,Lung,A549/ATCC,200,8,1,.5,u,,,0,,,80,,,Y",
     ]
     with zipfile.ZipFile(path, "w") as out:
         out.writestr("ComboDrugGrowth_Nov2017.csv", header + "".join(common + row + "\n" for row in rows))
     result = compare_combinations(path, source="nci-almanac", drugs=("NSC:100", "200"), release="2017")
     assert result["complete_comparisons"] == 1
-    first, second = result["comparisons"]
+    first, second, third = result["comparisons"]
     assert first["context"]["plate"] == "P1"
     assert first["drug_a"] == {"id": "NSC:100", "name": "NSC:100", "dose": 0.1, "unit": "uM", "sample": "1"}
     assert first["drug_b"]["dose"] == 0.5
@@ -41,7 +44,11 @@ def test_almanac_keeps_same_plate_same_sample_pairs_and_native_units(tmp_path):
     assert second["single_a"] is None
     assert second["single_b"]["mean"] == 80
     assert second["difference_from_best_single"] is None
-    assert "Missing exact-dose single" in combinations_html(result)
+    assert third["single_a"] is None
+    assert third["single_b"]["mean"] == 80
+    report = combinations_html(result)
+    assert "Missing exact-dose single" in report
+    assert all(text in report for text in ("Sample 1", "07/20/2011", "NCI ComboScore", "NCI expected growth"))
     rows = list(csv.DictReader(io.StringIO(combinations_csv(result))))
     assert rows[0]["single_a"] == "60.0"
     assert rows[1]["single_a"] == ""
@@ -67,3 +74,18 @@ def test_emerald_growth_matches_molar_units_without_borrowing_an_arm(tmp_path):
     assert a549["difference_from_best_single"] == pytest.approx(-0.4)
     assert mcf7["single_b"] is None
     assert mcf7["difference_from_best_single"] is None
+
+
+def test_combination_provenance_refuses_a_changed_file(tmp_path, monkeypatch):
+    from cellscreen import combinations
+
+    path = tmp_path / "input.csv"
+    path.write_text("Initial input")
+
+    def read_then_change(path, drugs, cell_lines, metadata):
+        path.write_text("Replacement while parsing")
+        return []
+
+    monkeypatch.setattr(combinations, "_almanac_comparisons", read_then_change)
+    with pytest.raises(ValueError, match="changed while reading"):
+        compare_combinations(path, source="nci-almanac", drugs=("100", "200"), release="2017")

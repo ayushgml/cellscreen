@@ -187,6 +187,12 @@ _NCI_CONTEXT = {
     "SCREENER": "screener", "STUDY": "study", "TESTDATE": "test_date", "PLATE": "plate",
     "PANELNBR": "panel_number", "CELLNBR": "cell_number", "PANEL": "cancer_group", "CELLNAME": "cell_line",
 }
+_NCI_SCOPE_FIELDS = ("SCREENER", "STUDY", "TESTDATE", "PLATE", "PANELNBR", "CELLNBR")
+
+
+def _nci_field(value: str | None) -> str | None:
+    stripped = (value or "").strip()
+    return None if stripped.upper() in {"", "NA", "N/A", "NULL"} else stripped
 
 
 def _almanac_comparisons(
@@ -223,12 +229,14 @@ def _almanac_comparisons(
             matched = {
                 nsc: _arm(
                     f"NSC:{nsc}", names.get(nsc, f"NSC:{nsc}"),
-                    row[f"CONC{arm}"], row[f"CONCUNIT{arm}"], row[f"SAMPLE{arm}"] or None,
+                    row[f"CONC{arm}"], row[f"CONCUNIT{arm}"], _nci_field(row[f"SAMPLE{arm}"]),
                 )
                 for arm, nsc in zip(slots, measured_ids, strict=True)
             }
             if len(slots) == 1:
-                singles[context, next(iter(matched.values()))].append(value)
+                single = next(iter(matched.values()))
+                if single.sample is not None and all(_nci_field(row[field]) for field in _NCI_SCOPE_FIELDS):
+                    singles[context, single].append(value)
             else:
                 key = context, matched[ids[0]], matched[ids[1]]
                 pairs[key].append(value)
@@ -255,6 +263,10 @@ def compare_combinations(
     """Compare a defined drug pair with its observed single-agent arms."""
     if not release.strip() or not all(drug.strip() for drug in drugs):
         raise ValueError("Provide a release label and two nonempty drug names or IDs.")
+    files = {key: file for key, file in (
+        ("measurements", path), ("cells", cell_metadata), ("names", compound_names),
+    ) if file is not None}
+    stamps = {key: _file_stamp(file) for key, file in files.items()}
     if source == "emerald-bay" and compound_names is None:
         comparisons = _emerald_comparisons(path, drugs, cell_lines or [], cell_metadata)
         scale = "growth_rate"
@@ -263,17 +275,24 @@ def compare_combinations(
         scale = "percent_growth_with_time_zero"
     else:
         raise ValueError("Use EmeraldBay cell metadata or NCI ALMANAC compound names with the matching source.")
+    inputs = {
+        key: {"filename": file.name, "sha256": compute_file_sha256(file)} for key, file in files.items()
+    }
+    for key, file in files.items():
+        if _file_stamp(file) != stamps[key]:
+            raise ValueError(f"Combination input changed while reading: {file.name}.")
     return {
         "schema_version": "1.0", "mode": "combinations", "source": source, "release": release,
         "scale": scale, "requested_drugs": list(drugs),
         "complete_comparisons": sum(row["difference_from_best_single"] is not None for row in comparisons),
         "comparisons": comparisons,
-        "inputs": {
-            key: {"filename": file.name, "sha256": compute_file_sha256(file)}
-            for key, file in (("measurements", path), ("cells", cell_metadata), ("names", compound_names))
-            if file is not None
-        },
+        "inputs": inputs,
     }
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def combinations_csv(result: dict[str, Any]) -> str:
@@ -306,26 +325,41 @@ def combinations_csv(result: dict[str, Any]) -> str:
 def combinations_html(result: dict[str, Any]) -> str:
     """Render a stand-alone comparison that clearly labels missing single-agent arms."""
     def arm_text(arm: dict[str, Any]) -> str:
-        return escape(f'{arm["name"]} {arm["dose"]:g} {arm["unit"]}')
+        text = escape(f'{arm["name"]} {arm["dose"]:g} {arm["unit"]}')
+        if arm["sample"] is not None:
+            text += f'<small>{escape(arm["id"])} · Sample {escape(arm["sample"])}</small>'
+        return text
 
     def measure(value: dict[str, Any] | None) -> str:
         return f'{value["mean"]:.4g} ({value["n"]})' if value is not None else "Missing exact-dose single"
 
+    def score_text(value: float | None) -> str:
+        return f"{value:.4g}" if value is not None else "—"
+
+    almanac = result["source"] == "nci-almanac"
     rows = []
     for row in result["comparisons"]:
         ctx = row["context"]
-        detail = " · ".join(ctx[key] for key in ("cancer_group", "screener", "study", "plate") if ctx.get(key))
+        detail = " · ".join(
+            ctx[key] for key in ("cancer_group", "screener", "study", "plate", "test_date") if ctx.get(key)
+        )
         score = row["difference_from_best_single"]
         diff = f"{score:+.4g}" if score is not None else "—"
+        native_scores = (
+            f'<td>{score_text(row["published_expected_growth"])}</td>'
+            f'<td>{score_text(row["published_combo_score"])}</td>' if almanac else ""
+        )
         rows.append(
             f'<tr><th scope="row">{escape(ctx["cell_line"])}<small>{escape(detail)}</small></th>'
             f'<td>{arm_text(row["drug_a"])}</td><td>{arm_text(row["drug_b"])}</td>'
             f'<td>{measure(row["pair"])}</td><td>{measure(row["single_a"])}</td>'
-            f'<td>{measure(row["single_b"])}</td><td>{diff}</td></tr>'
+            f'<td>{measure(row["single_b"])}</td><td>{diff}</td>{native_scores}</tr>'
         )
     source = escape(f'{result["source"]} · {result["release"]} · {result["scale"]}')
     counts = f'{result["complete_comparisons"]} of {len(rows)} comparisons have both single-drug arms.'
-    body = "".join(rows) if rows else '<tr><td colspan="7">No observed pairs match the filters.</td></tr>'
+    column_count = 9 if almanac else 7
+    body = "".join(rows) if rows else f'<tr><td colspan="{column_count}">No observed pairs match the filters.</td></tr>'
+    native_headings = "<th>NCI expected growth</th><th>NCI ComboScore</th>" if almanac else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -338,6 +372,6 @@ def combinations_html(result: dict[str, Any]) -> str:
         'Values are source means with the number of rows in parentheses. '
         'A negative difference indicates lower observed growth than the better single arm.</p>'
         '<div class="table"><table><thead><tr><th>Cell line</th><th>Drug A</th><th>Drug B</th>'
-        '<th>Pair</th><th>A alone</th><th>B alone</th><th>Difference</th></tr></thead>'
+        f'<th>Pair</th><th>A alone</th><th>B alone</th><th>Difference</th>{native_headings}</tr></thead>'
         f'<tbody>{body}</tbody></table></div></main></body></html>'
     )

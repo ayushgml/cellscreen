@@ -737,8 +737,8 @@ def validate_plate_plan_for_run(
             if actual_csv_sha != expected_lsha:
                 return False, "Mismatched plate_plan.json and plate_map.csv layout_sha256."
 
-    # Validate input_vector_digests against actual validated NPZ digests (supporting legacy v1.0 runs
-    # whose ScreenResultRecord lacks vector_sha256 by hashing the live NPZ via RunStore)
+    # Bind the layout to live NPZ bytes. Recorded digests are a fallback for
+    # callers that have no RunStore, including older independent validators.
     input_digests = plan.get("input_vector_digests")
     ok_ids = {iid for iid, rec in latest_records.items() if rec.status == "ok"}
     if not isinstance(input_digests, dict) or (ok_ids and not input_digests):
@@ -754,10 +754,9 @@ def validate_plate_plan_for_run(
         if rec is None or rec.status != "ok":
             return False, f"Stale plate_plan.json: missing active record for '{iid}'."
         actual_vsha = rec.vector_sha256
-        if actual_vsha is None and store is not None:
+        if store is not None:
             val = store.validate_record_vector(rec, require_sha256=require_sha)
-            if val.is_valid:
-                actual_vsha = val.sha256
+            actual_vsha = val.sha256 if val.is_valid else None
         if not actual_vsha or actual_vsha != expected_vsha:
             return (
                 False,

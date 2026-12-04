@@ -8,7 +8,12 @@ from test_measured_evidence import make_run
 from typer.testing import CliRunner
 
 from cellscreen.cli import app
-from cellscreen.plate import PlateCandidate, build_plate_plan, write_plate_outputs
+from cellscreen.plate import (
+    PlateCandidate,
+    build_plate_plan,
+    validate_plate_plan_for_run,
+    write_plate_outputs,
+)
 from cellscreen.plate_readings import analyze_plate_readings
 
 
@@ -84,6 +89,35 @@ def test_matrix_missing_values_and_duplicate_wells(tmp_path):
         analyze_plate_readings(plan, b"well,signal\nA01,1\nA1,2\n")
     with pytest.raises(ValueError, match="outside"):
         analyze_plate_readings(plan, b"well,signal\nA7,1\n")
+    with pytest.raises(ValueError, match="Malformed reader CSV"):
+        analyze_plate_readings(plan, b'well,signal\nA1,"30')
     only_one = analyze_plate_readings(plan, f"well,signal\n{next(iter(readings))},1\n".encode())
     assert only_one["missing_wells"]
     assert only_one["controls"]["z_prime"] is None
+
+
+def test_plate_validation_checks_live_vector_bytes_even_when_record_has_a_digest(tmp_path):
+    store, plan = _layout(tmp_path)
+    record = store.load_results_raw()[0]
+    record = record.model_copy(update={"vector_sha256": plan["input_vector_digests"][record.item_id]})
+    vector = store.run_dir / record.vector_file
+    vector.write_bytes(b"corrupt vectors")
+    valid, reason = validate_plate_plan_for_run(
+        plan, store.load_manifest(), {record.item_id: record}, store=store,
+        manifest_sha256=plan["manifest_sha256"], csv_path=store.run_dir / "plate_map.csv",
+    )
+    assert not valid and "digest" in reason
+
+
+def test_bad_plate_results_sidecar_leaves_the_rest_of_the_report_readable(tmp_path):
+    store, plan = _layout(tmp_path)
+    readings = tmp_path / "readings.csv"
+    readings.write_text("well,signal\n" + "".join(f"{w},{v}\n" for w, v in _readings(plan)))
+    runner = CliRunner()
+    assert runner.invoke(app, ["plate-read", str(store.run_dir), str(readings)]).exit_code == 0
+    sidecar = store.run_dir / "plate_results.json"
+    broken = json.loads(sidecar.read_bytes())
+    broken["controls"]["blocks"] = []
+    sidecar.write_text(json.dumps(broken))
+    assert runner.invoke(app, ["report", str(store.run_dir)]).exit_code == 0
+    assert "Plate results unavailable" in store.report_path.read_text()

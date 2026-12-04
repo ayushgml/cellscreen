@@ -5,7 +5,7 @@
 The demos ran the release CLI on EmeraldBay and NCI ALMANAC with four drug
 pairs. Every complete comparison had both single drugs at the same dose and
 source context.
-[Inputs and commands](combinations-and-plates.md)
+[Source files and example commands](combinations-and-plates.md)
 
 | Source | Drug pair | Observed comparisons | Both singles | Cell lines | Tissue groups |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -19,6 +19,12 @@ The report retained the 52 EmeraldBay dose comparisons missing at least
 one single arm and left their relative difference empty. The source scales
 and NCI experimental contexts stayed separate. R and pandas each read all
 377 comparisons from the exported CSVs.
+
+The EmeraldBay demos used the pinned revision in the guide with no cell-line
+filter. The NCI demos used the official November 2017 archive, with NSC pairs
+125973 and 681239, and 119875 and 701852. Both NCI queries filtered to
+`A549/ATCC`, `MCF7`, `HT29`, `SK-MEL-2`, `PANC-1`, `786-0`, `K-562`, and
+`OVCAR-3`. A source row appears only where the requested pair was recorded.
 
 ## Plate reader workflows
 

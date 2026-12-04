@@ -39,7 +39,7 @@ def _read_csv(
     payload: bytes, allowed: set[str], reader_format: ReaderFormat,
     well_column: str, signal_column: str,
 ) -> dict[str, float | None]:
-    records = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=""))
+    records = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
     header = [name.strip() for name in next(records, ())]
     if len(header) < 2 or len(header) != len(set(header)):
         raise ValueError("Reader CSV needs a unique header with at least two columns.")
@@ -113,7 +113,10 @@ def analyze_plate_readings(
     slots = {well["well"]: well for well in plan["wells"]}
     if set(slots) != expected or len(slots) != len(plan["wells"]):
         raise ValueError("The plate map must contain exactly one entry for every physical well.")
-    readings = _read_csv(payload, expected, reader_format, well_column, signal_column)
+    try:
+        readings = _read_csv(payload, expected, reader_format, well_column, signal_column)
+    except csv.Error as exc:
+        raise ValueError(f"Malformed reader CSV: {exc}") from exc
     rows = [
         {
             "well": key, "role": slot["role"], "item_id": slot["item_id"],
@@ -167,7 +170,7 @@ def import_plate_readings(
         plan = json.loads((store.run_dir / "plate_plan.json").read_bytes())
         manifest_sha = hashlib.sha256(store.manifest_path.read_bytes()).hexdigest()
         valid, reason = validate_plate_plan_for_run(
-            plan, store.load_manifest(), store.load_latest_results(require_valid_vectors=True),
+            plan, store.load_manifest(), store.load_latest_results(),
             manifest_sha256=manifest_sha, csv_path=store.run_dir / "plate_map.csv", store=store,
         )
         if not valid:
@@ -219,6 +222,8 @@ def render_plate_readings(store: RunStore, plan: dict[str, Any] | None, manifest
                 f'<td>{fmt(relative["sd"])}</td></tr>'
             )
         controls = result["controls"]
+        if not isinstance(controls["blocks"], dict):
+            return unavailable
         n_veh, n_pos = int(controls["vehicle"]["n"]), int(controls["positive"]["n"])
         veh_mean, pos_mean = fmt(controls["vehicle"]["mean"]), fmt(controls["positive"]["mean"])
         veh_cv, pos_cv = fmt(controls["vehicle"]["cv"]), fmt(controls["positive"]["cv"])
