@@ -9,7 +9,7 @@
     {
       "dataset": "tahoe",
       "reference": "https://storage.googleapis.com/arc-institute-virtual-cell-atlas/tahoe100M/2025-02-25/README.md",
-      "release": "2025-02-25",
+      "release": "arc-2025-02-25",
       "exposure_hours": 24,
       "cell_lines": {
         "A549": "CVCL_0023",

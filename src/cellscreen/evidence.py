@@ -16,7 +16,12 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from cellscreen.analytics import normalize_dose_to_um, parse_concentration_string
+from cellscreen.analytics import (
+    _UNESTABLISHED_SCALES,
+    _resolve_spec_dose_um,
+    _validate_exposure_hours,
+    normalize_dose_to_um,
+)
 from cellscreen.eval import (
     HeldOutUnit,
     TrainingUnit,
@@ -24,6 +29,7 @@ from cellscreen.eval import (
     load_training_units,
     spearman_average_rank,
 )
+from cellscreen.schemas import ScreenResultRecord
 from cellscreen.store import (
     RunStore,
     acquire_path_lock,
@@ -49,7 +55,18 @@ COMPOUND_ALIASES = {
     "gsk1120212": "trametinib",
     "trametinib (gsk1120212)": "trametinib",
     "ps-341": "bortezomib",
+    "bosutinib (ski-606)": "bosutinib",
+    "s1014": "bosutinib",
+    "s1021": "dasatinib",
+    "s1030": "panobinostat",
+    "s2673": "trametinib",
+    "pubchem:387447": "bortezomib",
+    "pubchem:6918837": "panobinostat",
+    "pubchem:11707110": "trametinib",
+    "pubchem:36314": "paclitaxel",
+    "pubchem:5311": "vorinostat",
 }
+CANONICAL_DRUGS = frozenset(COMPOUND_ALIASES.values())
 CELL_LINES = {
     "a549": "CVCL_0023", "nci-h460": "CVCL_0459", "bt-474": "CVCL_0179",
     "ht-29": "CVCL_0320", "sk-mel-2": "CVCL_0069", "panc-1": "CVCL_0480",
@@ -66,6 +83,18 @@ def compound_key(value: str) -> str:
     return COMPOUND_ALIASES.get(name, name)
 
 
+def compound_identity(name: str, declared_id: str | None = None) -> str:
+    display = compound_key(name)
+    if declared_id is None:
+        return display
+    identity = compound_key(declared_id)
+    if not identity:
+        raise ValueError("Compound ID cannot be blank.")
+    if display in CANONICAL_DRUGS and identity in CANONICAL_DRUGS and display != identity:
+        raise ValueError(f"Compound ID {declared_id} disagrees with {name}.")
+    return identity
+
+
 def cell_key(value: str) -> str:
     name = _name(value)
     return CELL_LINES.get(name, name.upper())
@@ -76,6 +105,7 @@ class MeasuredProfile(BaseModel):
 
     id: str = Field(min_length=1)
     compound: str = Field(min_length=1)
+    compound_id: str | None = None
     cell_line: str = Field(min_length=1)
     cell_line_id: str | None = None
     dose: float = Field(ge=0)
@@ -86,6 +116,7 @@ class MeasuredProfile(BaseModel):
     delta: list[float | None]
     training_overlap: Literal["seen", "held_out", "unknown"] = "unknown"
     training_reference: str | None = None
+    training_checkpoint_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def check_identity(self) -> MeasuredProfile:
@@ -98,7 +129,12 @@ class MeasuredProfile(BaseModel):
         normalize_dose_to_um(self.dose, self.dose_unit)
         if self.training_overlap != "unknown" and not self.training_reference:
             raise ValueError("A known training-overlap status requires a training reference.")
-        known = CELL_LINES.get(_name(self.cell_line))
+        compound_identity(self.compound, self.compound_id)
+        known = cell_key(self.cell_line)
+        if not re.fullmatch(r"CVCL_[A-Z0-9]{4}", known):
+            known = None
+        if self.cell_line_id is None and known:
+            self.cell_line_id = known
         if self.cell_line_id and known and known != cell_key(self.cell_line_id):
             raise ValueError(f"Cell line {self.cell_line} disagrees with {self.cell_line_id}.")
         return self
@@ -121,9 +157,44 @@ class EvidencePack(BaseModel):
         return self
 
 
+def validate_evidence_destination(
+    path: Path, *, mode: str | None = None, inputs: tuple[Path | None, ...] = (),
+) -> Path:
+    """Resolve a destination without replacing immutable run state or an input."""
+    path = path.expanduser()
+    if path.is_symlink():
+        raise ValueError(f"Evidence output cannot be a symlink: {path}.")
+    target = path.parent.resolve() / path.name
+    if any(target == source.expanduser().resolve() for source in inputs if source is not None):
+        raise ValueError(f"Evidence output is a protected input file: {path}.")
+    for parent in target.parents:
+        store = RunStore(parent)
+        if not store.manifest_path.is_file() or not store.vectors_dir.is_dir():
+            continue
+        protected = {
+            store.manifest_path, store.results_path, store.report_path, store.lock_path,
+            store.analysis_path, store.telemetry_path, store.run_dir / "plate_map.csv",
+            store.run_dir / "plate_plan.json", store.run_dir / "shortlist.json",
+        }
+        if target.is_relative_to(store.vectors_dir) or target in protected:
+            raise ValueError(f"Evidence output would replace a protected run file: {path}.")
+        if target == store.resolve_controls_pack_path(store.load_manifest()):
+            raise ValueError(f"Evidence output would replace a protected controls pack: {path}.")
+        reserved = {
+            store.run_dir / EVIDENCE_FILE: "evidence",
+            store.run_dir / LAB_EVIDENCE_FILE: "lab_validation",
+            store.run_dir / _preview_filename(EVIDENCE_FILE): "evidence",
+            store.run_dir / _preview_filename(LAB_EVIDENCE_FILE): "lab_validation",
+        }
+        if target in reserved and mode != reserved[target]:
+            raise ValueError(f"Evidence output is reserved for {reserved[target]}: {path}.")
+        break
+    return target
+
+
 def write_evidence_json(path: Path, payload: dict[str, Any]) -> None:
     """Publish one complete, deterministic JSON artifact."""
-    path = path.expanduser().resolve()
+    path = validate_evidence_destination(path, mode=payload.get("mode"))
     path.parent.mkdir(parents=True, exist_ok=True)
     with acquire_path_lock(path):
         tmp = None
@@ -294,24 +365,36 @@ def _match_status(
     return "exact_condition" if _close(exposure, other_time) else "different_exposure"
 
 
+def _established_scale(left: str | None, right: str | None) -> bool:
+    return bool(left and left == right and left.strip().lower() not in _UNESTABLISHED_SCALES)
+
+
 def _summarize_profile(
-    pack: EvidencePack, profile: MeasuredProfile, status: str, *, model_id: str, dataset: str,
+    pack: EvidencePack, profile: MeasuredProfile, status: str, *, model_id: str, record: ScreenResultRecord,
     expression_scale: str | None, genes: list[str], measured_genes: set[str],
     prediction: np.ndarray, mean_shift: np.ndarray, ridge: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    cross_assay = pack.source not in {dataset, "lab"}
-    # External data without equal scales can support directional or rank comparisons.
-    same_scale = bool(expression_scale and expression_scale == pack.expression_scale and not cross_assay)
-    overlap = profile.training_overlap if model_id == "google/cellgemma-e4b" else "unknown"
+    cross_assay = pack.source not in {record.dataset, "lab"}
+    same_scale = _established_scale(expression_scale, pack.expression_scale) and not cross_assay
+    overlap_bound = (
+        model_id == "google/cellgemma-e4b" and record.server_backend in {"mlx", "vllm"}
+        and bool(record.checkpoint_sha256)
+        and profile.training_checkpoint_sha256 == record.checkpoint_sha256
+    )
+    overlap = profile.training_overlap if overlap_bound else "unknown"
     row = {
         "profile_id": profile.id, "source": pack.source, "release": pack.release,
         "source_url": SOURCE_URLS[pack.source], "reference_sha256": pack.input_sha256,
-        "compound": profile.compound, "cell_line": profile.cell_line,
+        "compound": profile.compound, "compound_id": compound_identity(profile.compound, profile.compound_id),
+        "cell_line": profile.cell_line,
         "cell_line_id": profile.cell_line_id, "dose_um": normalize_dose_to_um(profile.dose, profile.dose_unit),
         "exposure_hours": profile.exposure_hours, "replicates": profile.replicates,
         "training_overlap": overlap,
         "training_reference": profile.training_reference if overlap != "unknown" else None,
+        "declared_training_overlap": profile.training_overlap, "declared_training_reference": profile.training_reference,
         "match": status, "cross_assay": cross_assay, "measured_scale": pack.expression_scale,
+        "prediction_scale": expression_scale,
+        "preparation_status": "single_preparation" if pack.source == "lab" and profile.replicates == 1 else None,
         "shared_genes": 0, "metrics": None,
     }
     if status not in {"exact_condition", "unknown_exposure"}:
@@ -334,10 +417,10 @@ def _summarize_profile(
         row["metrics"]["ridge_linear"] = _metrics(
             ridge[indices], observed, comparable_scale=comparable_scale,
         )
-    row["genes"] = [
-        {"gene": genes[i], "measured_delta": float(y), "predicted_delta": float(p)}
-        for i, y, p in zip(indices, observed, predicted, strict=True)
-    ]
+    row["gene_deltas"] = {
+        "gene": [genes[i] for i in indices],
+        "measured_delta": observed.tolist(), "predicted_delta": predicted.tolist(),
+    }
     return row
 
 
@@ -349,7 +432,10 @@ def compare_evidence(
     by_condition: dict[tuple[str, str], list[tuple[EvidencePack, MeasuredProfile]]] = defaultdict(list)
     for pack in packs:
         for profile in pack.profiles:
-            key = compound_key(profile.compound), cell_key(profile.cell_line_id or profile.cell_line)
+            key = (
+                compound_identity(profile.compound, profile.compound_id),
+                cell_key(profile.cell_line_id or profile.cell_line),
+            )
             by_condition[key].append((pack, profile))
     with store.acquire_lock():
         manifest = store.load_manifest()
@@ -375,7 +461,11 @@ def compare_evidence(
             ctrl = pack_cells.get(record.cell_idx) if pack_cells is not None else None
             line = record.cell_line_id or record.cell_line
             if ctrl is not None:
-                line = ctrl.cell_line_id or ctrl.cell_line
+                control_line = ctrl.cell_line_id or ctrl.cell_line
+                if line and control_line and cell_key(line) != cell_key(control_line):
+                    item["status"] = "conflicting_control_identity"
+                    continue
+                line = control_line or line
             if not line and manifest.schema_version == "1.0" and pack_cells is None:
                 if record.cell_idx not in builtin_cells:
                     from cellscreen.assets import CellGemmaAssetManager
@@ -393,7 +483,13 @@ def compare_evidence(
             if not line or (pack_cells is not None and ctrl is None):
                 item["status"] = "missing_control_identity"
                 continue
-            candidates = by_condition[compound_key(spec.drug_name), cell_key(line)]
+            try:
+                compound = compound_identity(spec.drug_name, spec.metadata.get("compound_id"))
+            except (TypeError, ValueError, AttributeError) as exc:
+                item["status"] = "invalid_condition"
+                item["error"] = str(exc)
+                continue
+            candidates = by_condition[compound, cell_key(line)]
             if not candidates:
                 item["status"] = "no_public_match" if mode == "evidence" else "no_measurement_match"
                 continue
@@ -410,24 +506,27 @@ def compare_evidence(
             measured_genes = set(genes)
             if ctrl is not None and ctrl.measured_mask is not None:
                 measured_genes = {gene for gene, flag in zip(genes, ctrl.measured_mask, strict=True) if flag}
-            raw_dose = parse_concentration_string(spec.concentration)
-            if "dose_value" in spec.metadata and "dose_unit" in spec.metadata:
-                raw_dose = spec.metadata["dose_value"], spec.metadata["dose_unit"]
-            dose = normalize_dose_to_um(*raw_dose) if raw_dose else None
-            exposure = spec.metadata.get("exposure_hours")
+            try:
+                dose = _resolve_spec_dose_um(spec)
+                exposure = _validate_exposure_hours(spec.metadata.get("exposure_hours"))
+            except (TypeError, ValueError) as exc:
+                item["status"] = "invalid_condition"
+                item["error"] = str(exc)
+                continue
             prediction = vectors["predicted_expr"].astype(np.float64) - vectors["ctrl_expr"]
             baseline = vectors["baseline"].astype(np.float64) - vectors["ctrl_expr"]
+            scale = record.expression_scale or (ctrl.expression_scale if ctrl else None)
             ridge = _ridge_delta(
                 train_units, genes, vectors["ctrl_expr"].astype(np.float64), manifest.dataset,
-            ) if train_units else None
+            ) if train_units and _established_scale(scale, packs[0].expression_scale) else None
             for pack, profile in candidates:
                 status = _match_status(
-                    dose, float(exposure) if exposure is not None else None,
+                    dose, exposure,
                     normalize_dose_to_um(profile.dose, profile.dose_unit), profile.exposure_hours,
                 )
                 item["matches"].append(_summarize_profile(
-                    pack, profile, status, model_id=manifest.model_id, dataset=manifest.dataset,
-                    expression_scale=record.expression_scale or (ctrl.expression_scale if ctrl else None),
+                    pack, profile, status, model_id=manifest.model_id, record=record,
+                    expression_scale=scale,
                     genes=genes, measured_genes=measured_genes, prediction=prediction,
                     mean_shift=baseline, ridge=ridge,
                 ))
@@ -442,10 +541,30 @@ def compare_evidence(
             "schema_version": "1.0", "mode": mode, "run_id": manifest.run_id,
             "manifest_sha256": compute_file_sha256(store.manifest_path), "items": items,
             "ridge_training_sha256": compute_file_sha256(train_path) if train_path else None,
+            "comparisons_scored": sum(row["metrics"] is not None
+                                      for item in items for row in item["matches"]),
         }
-        filename = LAB_EVIDENCE_FILE if mode == 'lab_validation' else EVIDENCE_FILE
-        write_evidence_json(store.run_dir / filename, payload)
+        filename = LAB_EVIDENCE_FILE if mode == "lab_validation" else EVIDENCE_FILE
+        details = store.run_dir / filename
+        write_evidence_json(details, payload)
+        preview = [
+            {
+                **item,
+                "matches": [{k: v for k, v in row.items() if k != "gene_deltas"}
+                            for row in item["matches"][:3]],
+            }
+            for item in items[:100]
+        ]
+        write_evidence_json(store.run_dir / _preview_filename(filename), {
+            "manifest_sha256": payload["manifest_sha256"], "mode": mode, "items": preview,
+            "details_sha256": compute_file_sha256(details),
+            "comparisons_scored": payload["comparisons_scored"],
+        })
     return payload
+
+
+def _preview_filename(filename: str) -> str:
+    return filename.removesuffix(".json") + "_preview.json"
 
 
 def render_evidence(store: RunStore, records: list[Any], manifest_sha256: str) -> str:
@@ -458,12 +577,18 @@ def _render_sidecar(
     store: RunStore, records: list[Any], manifest_sha256: str, filename: str,
 ) -> str:
     """Render a compact, safely escaped preview of the comparison sidecar."""
-    path = store.run_dir / filename
-    if not path.is_file():
+    details = store.run_dir / filename
+    if not details.is_file() or details.is_symlink():
         return ""
+    path = store.run_dir / _preview_filename(filename)
     try:
+        if path.is_symlink():
+            raise ValueError("Unexpected evidence preview symlink.")
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if payload["manifest_sha256"] != manifest_sha256:
+        if (
+            payload["manifest_sha256"] != manifest_sha256
+            or payload["details_sha256"] != compute_file_sha256(details)
+        ):
             return '<p class="mono-note">Measured evidence needs refreshing for this run.</p>'
         current = {record.item_id: record for record in records if record.status == "ok"}
         rows = []
@@ -488,7 +613,8 @@ def _render_sidecar(
                     match["match"].replace("_", " ") + (" / cross-assay" if match["cross_assay"] else ""),
                     f'{match["dose_um"]:.4g} µM',
                     f'{match["exposure_hours"]:g} h' if match["exposure_hours"] else "Unknown",
-                    match["replicates"] or "Unknown", match["training_overlap"].replace("_", " "),
+                    "1 (descriptive)" if match.get("preparation_status") else match["replicates"] or "Unknown",
+                    match["training_overlap"].replace("_", " "),
                     match["shared_genes"], f"{agreement:.1%}" if agreement is not None else "—",
                 ]
                 cells_html = [f"<td>{html.escape(str(cell))}</td>" for cell in cells]
@@ -502,10 +628,11 @@ def _render_sidecar(
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return '<p class="mono-note">Measured evidence could not be read. Rerun the comparison.</p>'
     title = "Measured evidence" if filename == EVIDENCE_FILE else "Lab measurements"
+    count = int(payload["comparisons_scored"])
     return f"""
     <section class="panel">
       <h2>{title}</h2>
-      <p class="mono-note">Up to three comparisons per condition. Open {filename} for sources,
+      <p class="mono-note">{count} scored comparisons. Up to three per condition are shown. Open {filename} for sources,
         baseline scores, and per-gene changes. An unknown exposure gives a descriptive comparison.</p>
       <div style="overflow-x:auto"><table><thead><tr><th>Condition</th><th>Source</th><th>Cell line</th><th>Match</th>
         <th>Dose</th><th>Exposure</th><th>Replicates</th><th>Training overlap</th><th>Shared genes</th>

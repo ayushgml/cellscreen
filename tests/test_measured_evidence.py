@@ -14,11 +14,11 @@ runner = CliRunner()
 
 def make_run(
     path: Path, *, dataset: str = "tahoe", line: str = "A549", drug: str = "Vorinostat",
-    line_id: str = "CVCL_0023",
+    line_id: str = "CVCL_0023", metadata: dict | None = None,
 ) -> RunStore:
     spec = PerturbationSpec(
         label=drug, modality="small_molecule", drug_name=drug,
-        smiles="CCCC", concentration="0.1 uM", metadata={"exposure_hours": 24},
+        smiles="CCCC", concentration="0.1 uM", metadata=metadata or {"exposure_hours": 24},
     )
     store = RunStore(path)
     store.init(RunManifest(schema_version="1.0", run_id="example", dataset=dataset, asset_repo_id="mock/test",
@@ -109,6 +109,14 @@ def test_eval_h5ad_pairs_measurements_with_their_own_controls(tmp_path: Path) ->
     assert match["replicates"] == 2
     assert match["metrics"]["cellgemma"]["rmse"] == 0
     assert match["metrics"]["identity"]["rmse"] > 0
+    manifest_before = store.manifest_path.read_bytes()
+    result = runner.invoke(app, [
+        "eval", str(store.run_dir), "--measured-h5ad", str(source), "--mapping", str(mapping),
+        "--output", str(store.manifest_path),
+    ])
+    assert result.exit_code != 0
+    assert "protected" in result.output
+    assert store.manifest_path.read_bytes() == manifest_before
 
 
 def test_import_public_tahoe_parquet(tmp_path: Path) -> None:
@@ -180,3 +188,65 @@ def test_exact_reference_comparisons_by_cell_line(
     assert matches[0]["shared_genes"] == 2
     assert matches[0]["metrics"]["cellgemma"]["rmse"] == 0
     assert matches[0]["metrics"]["identity"]["rmse"] == 1
+
+
+
+def test_evidence_never_compares_conflicting_prompted_and_typed_doses(tmp_path: Path) -> None:
+    from cellscreen.evidence import EvidencePack, MeasuredProfile, compare_evidence
+
+    store = make_run(tmp_path / "run", metadata={
+        "exposure_hours": 24, "dose_value": 1, "dose_unit": "uM",
+    })
+    pack = EvidencePack(
+        source="tahoe", release="fixture", input_sha256="0" * 64, expression_scale="ln_cp1543",
+        profiles=[MeasuredProfile(
+            id="different-dose", compound="Vorinostat", cell_line="A549", dose=1, dose_unit="uM",
+            exposure_hours=24, genes=["A", "B"], delta=[1, -1],
+        )],
+    )
+    item = compare_evidence(store, [pack])["items"][0]
+    assert item["status"] == "invalid_condition"
+    assert "Dose metadata conflict" in item["error"]
+    assert item["matches"] == []
+
+
+def test_evidence_sidecar_does_not_follow_symlinks(tmp_path: Path) -> None:
+    from cellscreen.evidence import write_evidence_json
+
+    outside = tmp_path / "unrelated.json"
+    outside.write_text('{"preserve": true}')
+    link = tmp_path / "copy.json"
+    link.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        write_evidence_json(link, {"preserve": False})
+    assert outside.read_text() == '{"preserve": true}'
+
+
+def test_explicit_cellosaurus_ids_cannot_disagree() -> None:
+    from cellscreen.evidence import MeasuredProfile
+
+    with pytest.raises(ValueError, match="disagrees"):
+        MeasuredProfile(
+            id="wrong", compound="Vorinostat", cell_line="CVCL_0023", cell_line_id="CVCL_0031",
+            dose=100, dose_unit="nM", genes=["A"], delta=[1],
+        )
+
+
+def test_unknown_scale_and_unbound_model_split_are_descriptive(tmp_path: Path) -> None:
+    from cellscreen.evidence import EvidencePack, MeasuredProfile, compare_evidence
+
+    store = make_run(tmp_path / "legacy")
+    last = store.load_results_raw()[-1]
+    store.append_result(last.model_copy(update={"expression_scale": "unknown", "server_backend": "mock"}))
+    pack = EvidencePack(
+        source="tahoe", release="fixture", input_sha256="0" * 64, expression_scale="unknown",
+        profiles=[MeasuredProfile(
+            id="declared", compound="SAHA", cell_line="A549", dose=0.1, dose_unit="uM",
+            exposure_hours=24, genes=["A", "B"], delta=[1, -1],
+            training_overlap="held_out", training_reference="example split",
+        )],
+    )
+    match = compare_evidence(store, [pack])["items"][0]["matches"][0]
+    assert match["metrics"]["cellgemma"]["rmse"] is None
+    assert match["metrics"]["cellgemma"]["direction_agreement"] == 1
+    assert match["training_overlap"] == "unknown"

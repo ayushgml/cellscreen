@@ -15,6 +15,7 @@ def main() -> None:
     parser.add_argument("measured", type=Path)
     parser.add_argument("mapping", type=Path)
     parser.add_argument("export", type=Path)
+    parser.add_argument("--pertpy", action="store_true", help="Check an expression distance with pertpy")
     args = parser.parse_args()
 
     measured = sc.read_h5ad(args.measured)
@@ -36,7 +37,22 @@ def main() -> None:
     # pertpy uses AnnData, with a perturbation label supplied using the obs column name.
     treated = profiles[~profiles.obs["is_control"]]
     print(treated.obs[["perturbation", "cell_line", "item_id"]].to_string(index=False))
-    print("Use obs['perturbation'] for pertpy labels and layers['predicted_lfc'] for effect sizes.")
+    if args.pertpy:
+        import pertpy as pt
+
+        item = treated.obs.iloc[0]
+        matched = profiles.obs[
+            profiles.obs["is_control"]
+            & (profiles.obs["cell_idx"] == item["cell_idx"])
+            & (profiles.obs["control_sha256"] == item["control_sha256"])
+        ]
+        assert len(matched) == 1, "Expected one matching control expression row"
+        predicted = profiles[[item.name]].layers["predicted_expr"]
+        control = profiles[matched.index].layers["ctrl_expr"]
+        distance = pt.tl.Distance("euclidean")
+        value = distance(predicted, control)
+        np.testing.assert_allclose(value, np.linalg.norm(predicted - control), atol=1e-6)
+        print(f"pertpy matched-control expression distance for {item['perturbation']}: {value:.6g}")
 
 
 if __name__ == "__main__":

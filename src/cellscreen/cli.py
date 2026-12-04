@@ -918,11 +918,22 @@ def eval_cmd(
             raise typer.BadParameter("Measured AnnData requires --mapping and one run directory.")
         if allow_single_dataset or exploratory:
             raise typer.BadParameter("These benchmark options apply to --truth.")
-        from cellscreen.evidence import LAB_EVIDENCE_FILE, compare_evidence, write_evidence_json
+        from cellscreen.evidence import (
+            LAB_EVIDENCE_FILE,
+            compare_evidence,
+            validate_evidence_destination,
+            write_evidence_json,
+        )
         from cellscreen.measured import load_lab_profiles
 
         try:
             store = RunStore(run_dirs[0])
+            inputs = (measured_h5ad, mapping, control_h5ad, hgnc, train)
+            validate_evidence_destination(
+                store.run_dir / LAB_EVIDENCE_FILE, mode="lab_validation", inputs=inputs,
+            )
+            if output is not None:
+                validate_evidence_destination(output, mode="lab_validation", inputs=inputs)
             dataset, pack = load_lab_profiles(
                 measured_h5ad, mapping, control_path=control_h5ad, hgnc_path=hgnc,
             )
@@ -940,7 +951,11 @@ def eval_cmd(
         if as_json:
             typer.echo(json.dumps(payload, allow_nan=False))
         else:
-            typer.echo(f"Measured comparisons saved to {store.run_dir / LAB_EVIDENCE_FILE}")
+            typer.echo(
+                f"{payload['comparisons_scored']} scored comparisons in {store.run_dir / LAB_EVIDENCE_FILE}"
+            )
+        if not payload["comparisons_scored"]:
+            raise typer.Exit(code=1)
         return
     if mapping is not None or control_h5ad is not None or hgnc is not None:
         raise typer.BadParameter("AnnData options require --measured-h5ad.")

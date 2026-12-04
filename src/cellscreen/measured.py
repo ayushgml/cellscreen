@@ -75,8 +75,8 @@ def _average_measured(matrix: Any, rows: list[int]) -> np.ndarray:
     return total / len(rows)
 
 
-def _gene_axis(adata: Any, mapping: MeasurementMapping, hgnc: HGNCResolver | None) -> list[str | None]:
-    raw = adata.var_names if mapping.gene_column is None else adata.var[mapping.gene_column]
+def _gene_axis(var: Any, mapping: MeasurementMapping, hgnc: HGNCResolver | None) -> list[str | None]:
+    raw = var.index if mapping.gene_column is None else var[mapping.gene_column]
     if hgnc is None:
         return [str(gene).strip().upper() for gene in raw]
     return [hgnc.resolve(str(gene)).resolved_symbol for gene in raw]
@@ -87,7 +87,12 @@ def load_lab_profiles(
     hgnc_path: Path | None = None,
 ) -> tuple[str, EvidencePack]:
     try:
-        import anndata
+        import h5py
+
+        try:
+            from anndata.io import read_elem, sparse_dataset
+        except ImportError:
+            from anndata.experimental import read_elem, sparse_dataset
     except ImportError as exc:
         raise RuntimeError("Install cellscreen[anndata] for measured .h5ad input.") from exc
 
@@ -112,9 +117,9 @@ def load_lab_profiles(
     canonical: list[str] | None = None
     paths = [measured_path, control_path] if control_path else [measured_path]
     for path in paths:
-        dataset = anndata.read_h5ad(path, backed="r")
-        try:
-            genes = _gene_axis(dataset, mapping, resolver)
+        with h5py.File(path, "r") as dataset:
+            var = read_elem(dataset["var"])
+            genes = _gene_axis(var, mapping, resolver)
             positions = {g: i for i, g in enumerate(genes) if g}
             if len(positions) != sum(bool(g) for g in genes):
                 raise ValueError(f"Gene symbols in {path.name} resolve to duplicates.")
@@ -125,8 +130,11 @@ def load_lab_profiles(
             elif set(positions) != set(canonical):
                 raise ValueError("Treated and control AnnData inputs must measure the same gene set.")
             order = [positions[gene] for gene in canonical]
-            matrix = dataset.X if mapping.matrix == "X" else dataset.layers[mapping.matrix]
-            obs = dataset.obs[list(columns.values())]
+            layer = dataset["X"] if mapping.matrix == "X" else dataset["layers"][mapping.matrix]
+            matrix = layer if isinstance(layer, h5py.Dataset) else sparse_dataset(layer)
+            obs = read_elem(dataset["obs"])[list(columns.values())]
+            if matrix.shape != (len(obs), len(var)):
+                raise ValueError(f"Expression and metadata shapes disagree in {path.name}.")
             if obs.isna().any(axis=None):
                 raise ValueError(f"Missing measurement metadata in {path.name}.")
             groups = defaultdict(list)
@@ -147,8 +155,6 @@ def load_lab_profiles(
                 else:
                     avg = _average_measured(matrix, rows)
                 sample_rows[key] = avg[order]
-        finally:
-            dataset.file.close()
 
     vehicle = compound_key(mapping.vehicle)
     conditions = defaultdict(list)

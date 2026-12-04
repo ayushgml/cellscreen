@@ -812,8 +812,24 @@ def test_report_realistic_100_item_ceiling_states_zero_increment_and_xss_safety(
             )
         )
 
+    from cellscreen.evidence import EvidencePack, MeasuredProfile, compare_evidence
+
+    profiles = [
+        MeasuredProfile(
+            id=f"record-{i}-{reference}", compound=spec.drug_name, cell_line="A549",
+            dose=i + 1, dose_unit="uM", exposure_hours=24, replicates=2,
+            genes=genes[:3], delta=[0.2, 0.4, -0.1],
+        )
+        for i, spec in enumerate(specs)
+        for reference in range(3)
+    ]
+    compare_evidence(store, [
+        EvidencePack(source="tahoe", release="test", input_sha256="0" * 64, profiles=profiles),
+    ])
     report_path = generate_report(run_dir)
     raw_bytes = report_path.read_bytes()
+    assert b"Measured evidence" in raw_bytes
+    assert raw_bytes.count(b"unknown exposure") >= 300
     assert len(raw_bytes) <= MAX_REPORT_BYTES_100_ITEMS, (
         f"100 realistic Q8-density items exceeded ceiling: {len(raw_bytes)} > {MAX_REPORT_BYTES_100_ITEMS}"
     )
