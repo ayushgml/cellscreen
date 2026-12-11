@@ -89,3 +89,34 @@ def test_combination_provenance_refuses_a_changed_file(tmp_path, monkeypatch):
     monkeypatch.setattr(combinations, "_almanac_comparisons", read_then_change)
     with pytest.raises(ValueError, match="changed while reading"):
         compare_combinations(path, source="nci-almanac", drugs=("100", "200"), release="2017")
+
+
+def test_almanac_handles_blank_names_lines_and_na_concindex(tmp_path):
+    csv_path = tmp_path / "almanac.csv"
+    header = (
+        "SCREENER,STUDY,TESTDATE,PLATE,PANELNBR,CELLNBR,PANEL,CELLNAME,"
+        "NSC1,SAMPLE1,CONCINDEX1,CONC1,CONCUNIT1,NSC2,SAMPLE2,CONCINDEX2,CONC2,CONCUNIT2,"
+        "PERCENTGROWTH,EXPECTEDGROWTH,SCORE,VALID\n"
+    )
+    rows = [
+        "FF,Trial,07/20/2011,P1,1,4,Lung,A549/ATCC,100,1,1,1e-7,M,200,8,2,.5,u,5,30,25,Y",
+        "FF,Trial,07/20/2011,P1,1,4,Lung,A549/ATCC,100,1,1,1e-7,M,,,NA,,,60,,,Y",
+        "FF,Trial,07/20/2011,P1,1,4,Lung,A549/ATCC,,,NA,,,200,8,2,.5,u,50,,,Y",
+    ]
+    csv_path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
+    names = tmp_path / "names.tsv"
+    names.write_text("100\tDrugAlpha\n\n200\tDrugBeta\n", encoding="utf-8")
+    res = compare_combinations(
+        csv_path, source="nci-almanac", drugs=("DrugAlpha", "DrugBeta"), release="2017",
+        compound_names=names,
+    )
+    assert res["complete_comparisons"] == 1
+    assert res["comparisons"][0]["difference_from_best_single"] == -45
+
+    bad_names = tmp_path / "bad_names.tsv"
+    bad_names.write_text("100\tDrugAlpha\textra\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed NCI compound names"):
+        compare_combinations(
+            csv_path, source="nci-almanac", drugs=("DrugAlpha", "DrugBeta"), release="2017",
+            compound_names=bad_names,
+        )

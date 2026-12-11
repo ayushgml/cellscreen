@@ -47,6 +47,8 @@ jobs:
           /tmp/smoke-venv/bin/cellscreen version
           /tmp/smoke-venv/bin/cellscreen list-decoders --json > /dev/null
           /tmp/smoke-venv/bin/cellscreen examples --show tahoe > /dev/null
+          /tmp/smoke-venv/bin/cellscreen learn --cancer breast --drug paclitaxel > /tmp/first-study.md
+          grep -F 'With `--cell-line BT-474` in Tahoe-100M' /tmp/first-study.md | grep -F 'Trametinib'
           /tmp/smoke-venv/bin/cellscreen init /tmp/smoke-run --example tahoe
           /tmp/smoke-venv/bin/cellscreen status /tmp/smoke-run --json > /dev/null
           /tmp/smoke-venv/bin/cellscreen install-skills --dry-run

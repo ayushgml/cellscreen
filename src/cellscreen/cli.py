@@ -703,6 +703,27 @@ def handoff_cmd(
         typer.echo(md)
 
 
+@app.command("learn")
+def learn_cmd(
+    cancer: str | None = typer.Option(None, "--cancer", help="Cancer to study. Omit to list choices."),
+    cell_line: str | None = typer.Option(None, "--cell-line", help="Focus on one example cell line."),
+    drug: str | None = typer.Option(None, "--drug", help="Drug to study. Starts with trametinib."),
+    gene: str | None = typer.Option(None, "--gene", help="DUSP6 (default), EGR1, or MKI67."),
+) -> None:
+    """Explore real cancer research measurements without a model or data download."""
+    from cellscreen.learn import render_starter_study
+
+    if cancer is None and any(value is not None for value in (cell_line, drug, gene)):
+        raise typer.BadParameter("Choose a cancer with --cancer before refining the question.")
+    try:
+        report = render_starter_study(
+            cancer, cell_line=cell_line, drug=drug or "Trametinib", gene=gene or "DUSP6"
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(report)
+
+
 @app.command("examples")
 def examples_cmd(
     show: str | None = typer.Option(

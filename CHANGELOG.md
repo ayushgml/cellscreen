@@ -2,6 +2,15 @@
 
 All notable changes to CellScreen are documented in this file.
 
+## [0.6.0] — 2026-12-11
+
+- Start with a cancer name in your coding agent. Choose Guided, Autopilot, or Run it myself.
+- Explore 48 real RNA measurements across six cancers and eight cell lines offline with `cellscreen learn`. Follow-ups preserve the cell line, study, dose, and exposure.
+- Identify simulated predictions in HTML reports. Evidence previews count the verified comparisons on display and flag missing or changed results.
+- Improve handling of measured genes, LINCS compound identity, ambiguous GDSC plate controls, NCI ALMANAC fields, and plate-reader files.
+
+[Student quickstart](docs/agent-quickstart.md) · [Data and methods](examples/first-study/README.md)
+
 ## [0.5.0] — 2026-12-05
 
 - Compare measured drug combinations with both exact-dose single agents

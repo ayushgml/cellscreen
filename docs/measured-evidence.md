@@ -27,7 +27,7 @@ Model training overlap defaults to unknown. A JSON profile can preserve a declar
 
 ## Compare a lab's own AnnData
 
-Provide one `.h5ad` with treated cells and vehicle controls, or pass the controls separately with `--control-h5ad`. Mark biological preparation IDs in the replicate column so that matched vehicle controls share the line, exposure, and preparation of the treated cells.
+Provide one `.h5ad` with treated cells and vehicle controls, or pass the controls separately with `--control-h5ad`. Mark biological preparation IDs in the replicate column so that matched vehicle controls share the line, exposure, and preparation of the treated cells, and record `0` in the dose column for vehicle control rows.
 
 ```json
 {

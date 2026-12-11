@@ -42,6 +42,12 @@ class LincsProfile(BaseModel):
     metadata_hash_matches: bool | None = None
     values: list[float]
 
+    @model_validator(mode="after")
+    def validate_compound_identity(self) -> LincsProfile:
+        declared_id = f"pubchem:{self.pubchem_id}" if self.pubchem_id is not None else None
+        compound_identity(self.compound, declared_id)
+        return self
+
 
 class LincsReference(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -234,13 +240,15 @@ def match_lincs_run(
         ).get(item_id)
         if record is None or record.status != "ok":
             raise ValueError(f"No completed prediction for {item_id}.")
+        control_cells = store.load_controls_pack_cells(manifest)
+        control = control_cells.get(record.cell_idx) if control_cells is not None else None
+        if control_cells is not None and control is None:
+            raise ValueError(f"Missing control cell {record.cell_idx} in controls pack for {item_id}.")
         verdict, vectors = store.load_and_validate_record_vectors(
             record, require_sha256=manifest.schema_version != "1.0",
         )
         if not verdict.is_valid or vectors is None:
             raise ValueError(f"No verified prediction vectors for {item_id}.")
-        control_cells = store.load_controls_pack_cells(manifest)
-        control = control_cells.get(record.cell_idx) if control_cells is not None else None
         control_id = control.cell_line_id if control is not None else None
         control_name = control.cell_line if control is not None else None
         query_id = control_id or record.cell_line_id
@@ -255,15 +263,17 @@ def match_lincs_run(
             raise ValueError(f"Conflicting recorded and control cell line IDs for {item_id}.")
         genes = vectors["genes"]
         changes = vectors["predicted_expr"].astype(np.float64) - vectors["ctrl_expr"]
-        measured_genes = set(genes)
+        measured_genes = {gene.strip().upper() for gene in genes}
         if control is not None and control.measured_mask is not None:
             measured_genes = {
-                gene for gene, measured in zip(control.genes, control.measured_mask, strict=True)
+                gene.strip().upper()
+                for gene, measured in zip(control.genes, control.measured_mask, strict=True)
                 if measured
             }
         query = {
-            gene.upper(): float(change)
-            for gene, change in zip(genes, changes, strict=True) if gene in measured_genes
+            gene.strip().upper(): float(change)
+            for gene, change in zip(genes, changes, strict=True)
+            if gene.strip().upper() in measured_genes
         }
         dose = _resolve_spec_dose_um(spec)
         exposure = _validate_exposure_hours(spec.metadata.get("exposure_hours"))

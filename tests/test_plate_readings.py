@@ -121,3 +121,14 @@ def test_bad_plate_results_sidecar_leaves_the_rest_of_the_report_readable(tmp_pa
     sidecar.write_text(json.dumps(broken))
     assert runner.invoke(app, ["report", str(store.run_dir)]).exit_code == 0
     assert "Plate results unavailable" in store.report_path.read_text()
+
+
+def test_render_plate_readings_rejects_symlink_sidecar(tmp_path):
+    from cellscreen.plate_readings import render_plate_readings
+
+    store, plan = _layout(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    (store.run_dir / "plate_results.json").symlink_to(outside)
+    rendered = render_plate_readings(store, plan, plan["manifest_sha256"])
+    assert "Plate results unavailable" in rendered

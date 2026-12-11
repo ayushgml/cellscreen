@@ -144,3 +144,59 @@ def test_lincs_cli_matches_a_saved_run_and_protects_the_manifest(tmp_path):
     rejected = runner.invoke(app, [*cmd, "--output", str(store.manifest_path)])
     assert rejected.exit_code != 0
     assert store.manifest_path.read_bytes() == original
+
+
+def test_lincs_rejects_conflicting_pubchem_id_on_import(tmp_path):
+    meta, directory, annotations = _sigcom_collection(tmp_path)
+    rows = json.loads(meta.read_bytes())
+    # vorinostat paired with panobinostat's PubChem CID must fail at import time
+    rows[0]["meta"]["pubchem_id"] = 6918837
+    meta.write_text(json.dumps(rows))
+    with pytest.raises(ValueError, match="disagrees"):
+        import_sigcom(meta, directory, annotations, release="SigCom LINCS 2021")
+
+
+def test_match_lincs_run_fails_closed_when_controls_pack_lacks_cell_idx(tmp_path):
+    import numpy as np
+
+    from cellscreen.controls import import_controls_file
+    from cellscreen.lincs import match_lincs_run
+    from cellscreen.schemas import PerturbationSpec, RunManifest, ScreenResultRecord
+    from cellscreen.store import RunStore
+
+    meta, directory, annotations = _sigcom_collection(tmp_path)
+    reference = import_sigcom(meta, directory, annotations, release="SigCom LINCS 2021")
+    pack_src = tmp_path / "ctrl.json"
+    # Pack only defines cell_idx=99 while the recorded result uses cell_idx=0.
+    pack_src.write_text(json.dumps({
+        "genes": ["A", "B", "C"],
+        "cells": [{
+            "cell_idx": 99, "cell_id": "c99", "control_type": "DMSO", "cell_line": "A549",
+            "cell_line_id": "CVCL_0023", "expression": [2.0, 2.0, 2.0],
+            "measured_mask": [True, True, True],
+        }],
+    }), encoding="utf-8")
+    staged = tmp_path / "staged.json"
+    p_info = import_controls_file(pack_src, dataset="tahoe", output_pack_path=staged)
+
+    spec = PerturbationSpec(
+        label="Vorinostat", modality="small_molecule", drug_name="Vorinostat",
+        smiles="CCCC", concentration="0.1 uM", metadata={"exposure_hours": 24},
+    )
+    store = RunStore(tmp_path / "run")
+    manifest = RunManifest(
+        schema_version="1.0", run_id="lincs-missing-ctrl", dataset="tahoe", asset_repo_id="mock/test",
+        controls_pack_file="controls_pack.json", control_pack_sha256=p_info["pack_sha256"],
+        allow_unvalidated_reference=True, perturbations=[spec],
+    )
+    store.init(manifest, staged_controls_pack=staged)
+    ctrl = np.array([2, 2, 2], np.float32)
+    pred = np.array([3, 1, 2], np.float32)
+    rel = store.save_vectors(spec.item_id, ["A", "B", "C"], ctrl, ctrl, pred, pred - ctrl)
+    store.append_result(ScreenResultRecord(
+        item_id=spec.item_id, label=spec.label, modality="small_molecule", status="ok",
+        dataset="tahoe", cell_idx=0, cell_line="A549", cell_line_id="CVCL_0023",
+        expression_scale="ln_cp1543", vector_file=rel,
+    ))
+    with pytest.raises(ValueError, match="Missing control cell 0"):
+        match_lincs_run(store, reference, spec.item_id, min_genes=3)

@@ -98,6 +98,9 @@ runs/<run_id>/
 ├── telemetry.json        # Boundary-separated server lock-wait, service & HTTP attempt timings
 ├── plate_plan.json       # Optional CPU 96/24-well randomized validation plate plan
 ├── plate_map.csv         # Paired RFC-4180 formula-safe well map (shared layout_sha256)
+├── plate_results.json    # Optional imported plate-reader measurements (`cellscreen plate-read`)
+├── measured_evidence.json# Optional public RNA comparison sidecar (`cellscreen evidence compare`)
+├── lab_validation.json   # Optional lab AnnData comparison sidecar (`cellscreen eval --measured-h5ad`)
 ├── shortlist.json        # Optional Stage-1 triage shortlist / calibration output
 ├── report.html           # Offline interactive report (full NPZ contrasts + Decision Dossier)
 ├── HANDOFF.md            # Optional cross-agent summary (`cellscreen handoff --write`)
@@ -116,3 +119,20 @@ measurements. Results go into `lab_validation.json`. The benchmark mode with
 exposure times need to be checked when comparing assays. Use the
 [measured evidence guide](https://github.com/ayushgml/cellscreen/blob/main/docs/measured-evidence.md)
 for file formats and Python and R examples.
+
+## Drug response, LINCS, combinations, plates & onboarding (CPU)
+
+- `cellscreen learn [--cancer <name>] [--cell-line <name>] [--drug <name>] [--gene <symbol>]`:
+  offline first-study explorer over bundled Tahoe-100M and sci-Plex 3 measurements.
+- `cellscreen response`: compare observed PRISM 20Q2 and GDSC2 dose–viability curves with local
+  DepMap mutation and CRISPR gene-effect context (`--html`, `--csv`, `--output`). See the
+  [drug response guide](https://github.com/ayushgml/cellscreen/blob/main/docs/drug-response.md).
+- `cellscreen lincs import` & `cellscreen match <run> --lincs <pack> --item-id <id>`:
+  import local SigCom LINCS Level 5 landmark signatures and rank predicted-minus-control responses
+  by Spearman rank correlation with per-gene contributions.
+- `cellscreen combinations`: compare measured EmeraldBay or NCI ALMANAC drug pairs against exact-dose
+  single-agent controls (`--html`, `--csv`, `--output`). See the
+  [combinations and plates guide](https://github.com/ayushgml/cellscreen/blob/main/docs/combinations-and-plates.md).
+- `cellscreen plate-read <run> <reader.csv> [--format long|matrix]`: join single-channel plate-reader
+  CSVs to a verified `plate_plan.json` + `plate_map.csv`, compute block-normalized relative signals
+  and control Z-prime, write `plate_results.json`, and refresh `report.html`.
