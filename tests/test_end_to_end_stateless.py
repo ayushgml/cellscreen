@@ -201,6 +201,7 @@ async def test_stateless_mid_task_agent_handoff_and_report(tmp_path: Path) -> No
     report_path = generate_report(run_dir)
     assert report_path.is_file()
     html_text = report_path.read_text(encoding="utf-8")
+    assert "Includes simulated predictions from the demo server." in html_text
     assert '<meta name="color-scheme" content="light dark">' in html_text
     assert "light-dark(" in html_text
     assert 'command="--sort"' in html_text

@@ -3,6 +3,9 @@
 This guide covers installing CellScreen, choosing where to run the model, writing a screen,
 reading the results, and fixing the problems you are most likely to hit.
 
+[Run a demo](../README.md#run-a-demo) · [Choose a cancer research workflow](research-workflows.md) ·
+[Get started with a coding agent](agent-quickstart.md)
+
 ## How it works
 
 CellScreen runs the two-stage CellGemma pipeline from the
@@ -45,19 +48,10 @@ uv sync --extra dev
 ```
 
 On Apple Silicon macOS (`arm64`) this installs MLX automatically. On Linux or Intel Macs, MLX
-is skipped and you point CellScreen at a vLLM server instead.
+is skipped and you point CellScreen at a vLLM server instead for model predictions.
 
-Check the pipeline without downloading the model:
-
-```bash
-cellscreen serve --mock --port 8410 &
-cellscreen init runs/demo --example tahoe
-cellscreen run runs/demo
-open runs/demo/report.html
-```
-
-The mock backend returns plausible-looking gene lists so you can see the whole flow in a few
-seconds. Its predictions mean nothing.
+From a checkout, use `uv run cellscreen`. If you installed the published package, use
+`cellscreen` directly. [Try the workflow with simulated results](../README.md#run-a-demo)
 
 ## Choose where to run the model
 
@@ -101,19 +95,22 @@ or network drive.
 
 ```bash
 uv run cellscreen serve --model models/cellgemma-e4b-q8 --port 8410
-uv run cellscreen health
 ```
 
-The server handles one request at a time, so extra `--concurrency` only queues requests.
+Use the checkpoint path you saved in step 1. Leave the server running in this terminal.
+It handles one request at a time, so extra `--concurrency` only queues requests.
 
 ### 3. Run a screen
 
+In a second terminal, check that the server is ready and start the bundled drug panel.
+
 ```bash
-uv run cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
+uv run cellscreen health
+uv run cellscreen init runs/tahoe-pilot --example tahoe
 uv run cellscreen run runs/tahoe-pilot
-open runs/tahoe-pilot/report.html
 ```
 
+Open `runs/tahoe-pilot/report.html` in a browser.
 `--timeout` is the per-request limit in seconds (default `1800`). Raise it if a perturbation
 takes longer on your machine, or requests will time out and retry.
 
@@ -124,7 +121,6 @@ weights with [vLLM](https://docs.vllm.ai) and run the same commands.
 
 ```bash
 pip install vllm
-pip install -e .   # from the cellscreen checkout
 
 vllm serve google/cellgemma-e4b \
   --served-model-name google/cellgemma-e4b \
@@ -134,8 +130,13 @@ vllm serve google/cellgemma-e4b \
   --gpu-memory-utilization 0.95 \
   --enforce-eager \
   --port 8410
+```
 
-cellscreen init runs/tahoe-pilot --from examples/tahoe_drugs.json
+Leave the server running and open a second terminal for the screen commands.
+
+```bash
+cellscreen health
+cellscreen init runs/tahoe-pilot --example tahoe
 cellscreen run runs/tahoe-pilot --concurrency 2
 ```
 
@@ -196,6 +197,9 @@ A screen is a JSON file. The bundled [`examples/`](../examples) cover drugs and 
 
 - `dataset` picks the Stage-2 decoder, and with it the control cells. Pick the one that matches
   your assay; decoders do not transfer across assays with different normalization.
+- `cell_idx` selects a control row within that dataset. For a different line, check the row's
+  identity in the dataset's control metadata or pass a same-assay control pack to `init`
+  with `--controls-file`. [Import controls](#translational-oncology--validation-workflows-cpu)
 - CRISPR and cytokine perturbations need only the gene symbol. CellScreen fills in the gene's
   knowledge-graph sentence from the model's `kg_sentences.json`.
 - `combinatorial` perturbations list `components`, each written the same way as a single
@@ -285,15 +289,8 @@ uv run cellscreen plate runs/<id> --format 96-well --seed 42
 
 ## Use with coding agents
 
-CellScreen ships skills that teach Claude Code, Codex and Antigravity the commands above:
-
-- `.claude/skills/cellscreen/` for Claude Code
-- `.agents/skills/cellscreen/` for Codex and Antigravity
-
-They work inside this repo automatically. When installed via PyPI, `uv tool`, or Homebrew, run
-`cellscreen install-skills` to copy the bundled skills into each agent's global skills folder
-(respecting `CLAUDE_CONFIG_DIR` and `CODEX_HOME`). Inside a git checkout, you can also symlink
-them with `./scripts/install_skills.sh`.
+The [agent quickstart](agent-quickstart.md) shows how to load the bundled skill in Claude Code,
+Codex, or Antigravity and gives copyable prompts for demos, research, and resuming a run.
 
 ## Troubleshooting
 

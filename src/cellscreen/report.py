@@ -1269,6 +1269,12 @@ def render_report_html(
         if stats.get("invalid_vectors")
         else ""
     )
+    demo_notice = (
+        '<p class="caveat-banner"><strong>Demo report.</strong> '
+        'Includes simulated predictions from the demo server.</p>'
+        if any(record.status == "ok" and record.server_backend == "mock" for record in records)
+        else ""
+    )
 
     modalities = sorted({i["modality"] for i in payload["items"]})
     mod_options = "\n".join(
@@ -1893,6 +1899,8 @@ def render_report_html(
         </button>
       </div>
     </header>
+
+    {demo_notice}
 
     <section class="kpi-grid" aria-label="Screen summary metrics">
       <div class="kpi">

@@ -8,3 +8,7 @@ assets (https://huggingface.co/google/cellgemma-e4b), which Google publishes
 under the Apache License, Version 2.0. Those weights are not redistributed here.
 CellScreen is an independent project and is not affiliated with or endorsed by
 Google or Google DeepMind.
+
+The first-study teaching subset summarizes public Tahoe-100M and sci-Plex 3
+measurements. See examples/first-study/README.md for the original studies,
+source data, and derivation.

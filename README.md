@@ -5,9 +5,7 @@
 <h1 align="center">CellScreen</h1>
 
 <p align="center">
-  Run in silico perturbation screens with
-  <a href="https://huggingface.co/google/cellgemma-e4b">CellGemma E4B</a>
-  on your own Mac or on any NVIDIA GPU.
+  Predict how drugs and gene changes affect cancer cells, and explore measurements from public studies.
 </p>
 
 <p align="center">
@@ -17,14 +15,73 @@
   <img alt="Backends: MLX and vLLM" src="https://img.shields.io/badge/backends-MLX%20%7C%20vLLM-7A8AA0">
 </p>
 
-You describe a panel of perturbations in a JSON file: drugs, CRISPR knockdowns, cytokines or
-combinations of them. CellScreen asks CellGemma how a cell's transcriptome responds to each
-one, decodes the answer into predicted expression and log-fold changes for every gene, and
-writes everything to a folder you can resume, share or open as an interactive report.
+CellScreen helps researchers decide what to test next. Start with a lab-grown cell line and
+a drug or gene to study. You can predict which genes change activity with CellGemma E4B,
+check what public studies measured, and open the results as an interactive report in your browser.
+
+## Start here
+
+### Tell your coding agent which cancer you want to study
+
+Open this repo in Claude Code, Codex, or Antigravity and tell the agent which cancer you want
+to study. With the CellScreen skill loaded, you can start with a single line:
+
+> Lung cancer.
+
+Replace lung cancer with the cancer you’re curious about. The agent can show you which cells
+researchers have studied and help you choose a first question. Pick **Guided** for one choice
+at a time, **Autopilot** to have the agent run a first study, or **Run it myself** to
+do it yourself. You can start with “Lung cancer. Autopilot.” to let the agent make the choices.
+
+The first study uses real measurements from lab-grown cancer cells. It runs locally with no
+GPU, model weights, or files to download after setup. [See the cancer and cell-line choices](docs/agent-quickstart.md#name-a-cancer)
+
+| I want to… | Start with |
+| --- | --- |
+| See what CellScreen does | [Run the lung cancer or leukemia demo](#run-a-demo) |
+| Study a particular cancer, drug, or drug pair | [Choose a cell line and a research workflow](docs/research-workflows.md) |
+| Have Codex, Claude Code, or Antigravity run it for me | [Set up the skill and copy a prompt](docs/agent-quickstart.md) |
+
+## Run a demo
+
+The `tahoe` demo shows four drug conditions in A549 lung cancer cells. The `k562` demo
+shows three gene-knockdown conditions in K562 leukemia cells. Both use simulated results
+to show how the reports work and run without downloading the CellGemma model weights.
+The first run fetches the supporting decoder and reference files from Hugging Face.
+
+With `uv` installed, run `uv tool install cellscreen`. If you cloned this repository instead,
+open terminals in the checkout and replace `cellscreen` with `uv run cellscreen` in the commands below.
+
+1. Start the demo server in one terminal and leave it running.
+
+   ```bash
+   cellscreen serve --mock --port 8410
+   ```
+
+2. Open a second terminal and run either demo or both.
+
+   ```bash
+   cellscreen init runs/lung-demo --example tahoe
+   cellscreen run runs/lung-demo
+   ```
+
+   ```bash
+   cellscreen init runs/leukemia-demo --example k562
+   cellscreen run runs/leukemia-demo
+   ```
+
+3. Open `runs/lung-demo/report.html` or `runs/leukemia-demo/report.html` in a browser.
+   Pick a condition from the dropdown, then look for **Top Upregulated** and **Top Downregulated**
+   to see which genes are shown as increasing or decreasing. The lung demo should show four
+   completed conditions and the leukemia demo should show three.
+   Stop the demo server with Ctrl+C when you finish.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ayushgml/cellscreen/main/assets/report-preview.png" width="860" alt="CellScreen report for a four-drug pilot screen: summary figures, a rank-salience plot, top up- and down-regulated genes, and a cross-perturbation heatmap">
+  <img src="assets/report-preview.png" width="860" alt="CellScreen report for a four-drug pilot screen showing top genes and a heatmap across treatments">
 </p>
+
+Ready for a research run? [Compare public measurements on a CPU](docs/research-workflows.md#choose-what-you-want-to-learn) or
+[set up CellGemma on Apple Silicon](docs/guide.md#run-on-an-apple-silicon-mac) or an [NVIDIA GPU](docs/guide.md#run-on-an-nvidia-gpu-with-vllm).
 
 ## Features
 
@@ -79,46 +136,8 @@ pip install "cellscreen[ingest]"
 brew install ayushgml/tap/cellscreen
 ```
 
-Or try it immediately with zero setup using the bundled mock backend and example panel:
-
-```bash
-cellscreen serve --mock --port 8410 &
-cellscreen init runs/demo --example tahoe
-cellscreen run runs/demo
-open runs/demo/report.html
-```
-
-Install the bundled coding-agent skills (Claude Code, Codex, Antigravity) globally:
-
-```bash
-cellscreen install-skills
-```
-
-### On an Apple Silicon Mac
-
-```bash
-cellscreen quantize --output models/cellgemma-e4b-q8 --recipe ple_q8   # once, 15.6 GB download
-cellscreen serve --model models/cellgemma-e4b-q8 --port 8410
-cellscreen init runs/tahoe-pilot --example tahoe
-cellscreen run runs/tahoe-pilot
-open runs/tahoe-pilot/report.html
-```
-
-Use `--recipe ple_bf16` instead if your Mac has 24 GB or more.
-
-### On an NVIDIA GPU
-
-```bash
-pip install vllm cellscreen
-vllm serve google/cellgemma-e4b --served-model-name google/cellgemma-e4b \
-  --max-model-len 12992 --max-num-seqs 4 --max-num-batched-tokens 4096 \
-  --gpu-memory-utilization 0.95 --enforce-eager --port 8410
-cellscreen init runs/tahoe-pilot --example tahoe
-cellscreen run runs/tahoe-pilot --concurrency 2
-```
-
-These flags fit a 24 GB L4. The [guide](https://github.com/ayushgml/cellscreen/blob/main/docs/guide.md#run-on-an-nvidia-gpu-with-vllm)
-explains them and shows how to run on Google Colab without opening a browser.
+For a checkout, see [development setup](#development). For coding agents, see the
+[agent quickstart](docs/agent-quickstart.md).
 
 ## Measured performance
 
@@ -135,7 +154,7 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 
 ## Documentation
 
-- [Guide](https://github.com/ayushgml/cellscreen/blob/main/docs/guide.md): installing, choosing hardware, writing screens, reading results, troubleshooting
+- [Guide](docs/guide.md) for installing, choosing hardware, writing screens, reading results, and troubleshooting
 - [Perturbation schemas and decoders](https://github.com/ayushgml/cellscreen/blob/main/.agents/skills/cellscreen/references/reference.md)
 - [Agent contract](https://github.com/ayushgml/cellscreen/blob/main/AGENTS.md): how coding agents should work with run folders
 - [Changelog](https://github.com/ayushgml/cellscreen/blob/main/CHANGELOG.md)
@@ -148,6 +167,7 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 | `cellscreen serve` | Start the local MLX server (`--mock` for a model-free dry run) |
 | `cellscreen health` | Check a local MLX or vLLM server and its status |
 | `cellscreen list-decoders` | List the 13 Stage-2 decoders |
+| `cellscreen learn` | Pick a cancer and explore bundled measurements from published studies |
 | `cellscreen examples` | List or inspect bundled example screen JSONs (`tahoe`, `k562`) |
 | `cellscreen init` | Create a run folder from `--from <file>` or `--example <name>` (with optional `--controls-file`) |
 | `cellscreen preflight` | Tokenizer-only context-limit, wire-compatibility, and PLE RAM check before inference |
@@ -158,6 +178,9 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 | `cellscreen match` | Zero-LLM signature reversal (`sRGES`/linear) across runs with Szalai viability flags |
 | `cellscreen evidence import` | Pin local Tahoe and sci-Plex measurements for comparison |
 | `cellscreen evidence compare` | Match a saved run to public RNA measurements and refresh its report |
+| `cellscreen response` | Compare measured dose–viability data across cell lines |
+| `cellscreen lincs import` | Prepare local LINCS RNA signatures for `cellscreen match` |
+| `cellscreen combinations` | Compare measured drug pairs with their single-drug arms |
 | `cellscreen eval` | Evaluate measured AnnData or run the held-out JSON benchmark |
 | `cellscreen export-h5ad` | Export validated vectors and layers to AnnData `.h5ad` (`[anndata]` extra) |
 | `cellscreen triage` | Export Stage-1 `shortlist.json` or run stratified short-cap (`2048` vs `8192`) calibration |
@@ -165,6 +188,7 @@ genes against the bf16 GPU run, compared to `0.21–0.51` between different drug
 | `cellscreen stability` | Evaluate K=5 sampling stability at T=0.7 per frozen backend/checkpoint/control |
 | `cellscreen epistasis` | Compute signed prior-corrected epistasis `Delta - (c - b)` and Norman split eval |
 | `cellscreen plate` | Build randomized 96-well or 24-well validation layouts (`plate_plan.json` + `plate_map.csv`) |
+| `cellscreen plate-read` | Add a lab's plate-reader CSV to a saved run report |
 | `cellscreen handoff` | Write a short summary for another agent |
 | `cellscreen install-skills` | Install bundled skills for Claude Code, Codex, and Antigravity |
 

@@ -38,6 +38,64 @@ def test_cli_examples_show() -> None:
     assert data["dataset"] == "k562"
 
 
+def test_cli_learn_lists_cancers_and_their_starter_cell_lines() -> None:
+    result = runner.invoke(app, ["learn"])
+    assert result.exit_code == 0, result.output
+    assert "| Lung | A549, NCI-H460 |" in result.output
+    assert "| Breast | BT-474, MCF7 |" in result.output
+    assert "| Leukemia | K562 |" in result.output
+
+
+def test_cli_learn_compares_real_measurements_within_the_selected_cancer() -> None:
+    report = runner.invoke(app, ["learn", "--cancer", "Lung cancer"])
+    assert report.exit_code == 0, report.output
+    assert "| A549 | Lung | Less | -0.0859 |" in report.output
+    assert "| NCI-H460 | Lung | More | +0.0842 |" in report.output
+    assert "BT-474" not in report.output and "HT-29" not in report.output
+    assert "0.05 µM" in report.output and "24 hours" in report.output
+    assert "https://doi.org/10.1016/j.cell.2026.08.035" in report.output
+    assert "1 treated sample" in report.output
+
+    follow_up = runner.invoke(
+        app, ["learn", "--cancer", "lung", "--drug", "paclitaxel", "--gene", "mki67"]
+    )
+    assert follow_up.exit_code == 0, follow_up.output
+    assert "| A549 | Lung | More | +0.1776 |" in follow_up.output
+
+    missing = runner.invoke(app, ["learn", "--cancer", "lung", "--drug", "unavailable"])
+    assert missing.exit_code != 0
+    assert "Paclitaxel" in missing.output and "Trametinib" in missing.output
+
+
+def test_cli_learn_keeps_study_conditions_separate() -> None:
+    result = runner.invoke(app, ["learn", "--cancer", "breast"])
+    assert result.exit_code == 0, result.output
+    tahoe, sciplex = result.output.split("## sci-Plex 3")
+    assert "BT-474" in tahoe and "0.05 µM" in tahoe
+    assert "MCF7" in sciplex and "0.1 µM" in sciplex
+
+    one_line = runner.invoke(app, ["learn", "--cancer", "breast", "--cell-line", "mcf7"])
+    assert one_line.exit_code == 0, one_line.output
+    assert "MCF7" in one_line.output and "BT-474" not in one_line.output
+
+
+def test_lesson_followups_preserve_the_displayed_experiment() -> None:
+    for drug, line, excluded in (
+        ("paclitaxel", "BT-474", "Dasatinib"),
+        ("dasatinib", "MCF7", "Paclitaxel"),
+    ):
+        result = runner.invoke(app, ["learn", "--cancer", "breast", "--drug", drug])
+        assert result.exit_code == 0, result.output
+        followups = result.output.split("## What you can ask next")[1]
+        assert line in followups and "Trametinib" in followups
+        assert excluded not in followups
+
+    mixed = runner.invoke(app, ["learn", "--cancer", "breast"])
+    followups = mixed.output.split("## What you can ask next")[1].splitlines()
+    assert any("BT-474" in line and "Paclitaxel" in line and "Dasatinib" not in line for line in followups)
+    assert any("MCF7" in line and "Dasatinib" in line and "Paclitaxel" not in line for line in followups)
+
+
 def test_install_agent_skills_copies_and_respects_env(tmp_path: Path) -> None:
     claude_cfg = tmp_path / "claude_cfg"
     codex_cfg = tmp_path / "codex_cfg"
