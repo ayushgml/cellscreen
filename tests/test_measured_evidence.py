@@ -269,3 +269,196 @@ def test_unknown_scale_and_unbound_model_split_are_descriptive(tmp_path: Path) -
     assert match["metrics"]["cellgemma"]["rmse"] is None
     assert match["metrics"]["cellgemma"]["direction_agreement"] == 1
     assert match["training_overlap"] == "unknown"
+
+
+def test_evidence_respects_control_measured_mask_and_case_insensitive_symbols(tmp_path: Path) -> None:
+    from cellscreen.controls import import_controls_file
+    from cellscreen.evidence import EvidencePack, MeasuredProfile, compare_evidence
+
+    pack_src = tmp_path / "ctrl.json"
+    pack_src.write_text(json.dumps({
+        "genes": ["A", "C1orf112", "B"],
+        "cells": [{
+            "cell_idx": 0, "cell_id": "c0", "control_type": "DMSO", "cell_line": "A549",
+            "cell_line_id": "CVCL_0023", "expression": [2.0, 2.0, 2.0],
+            "measured_mask": [True, True, False],
+        }],
+    }), encoding="utf-8")
+    staged = tmp_path / "staged.json"
+    p_info = import_controls_file(pack_src, dataset="tahoe", output_pack_path=staged)
+
+    spec = PerturbationSpec(
+        label="Vorinostat", modality="small_molecule", drug_name="Vorinostat",
+        smiles="CCCC", concentration="0.1 uM", metadata={"exposure_hours": 24},
+    )
+    store = RunStore(tmp_path / "run")
+    manifest = RunManifest(
+        schema_version="1.0", run_id="mask-order", dataset="tahoe", asset_repo_id="mock/test",
+        controls_pack_file="controls_pack.json", control_pack_sha256=p_info["pack_sha256"],
+        allow_unvalidated_reference=True, perturbations=[spec],
+    )
+    store.init(manifest, staged_controls_pack=staged)
+    control = np.array([2, 2, 2], np.float32)
+    prediction = np.array([3, 1, 0], np.float32)
+    rel = store.save_vectors(
+        spec.item_id, ["A", "C1ORF112", "B"], control, control, prediction, prediction - control,
+    )
+    store.append_result(ScreenResultRecord(
+        item_id=spec.item_id, label=spec.label, modality="small_molecule", status="ok",
+        dataset="tahoe", cell_idx=0, cell_line="A549", cell_line_id="CVCL_0023",
+        expression_scale="ln_cp1543", vector_file=rel,
+    ))
+    evidence = EvidencePack(
+        source="tahoe", release="fixture", input_sha256="0" * 64, expression_scale="ln_cp1543",
+        profiles=[MeasuredProfile(
+            id="p1", compound="Vorinostat", cell_line="A549", dose=0.1, dose_unit="uM",
+            exposure_hours=24, genes=["A", "C1orf112", "B"], delta=[1.0, -1.0, -2.0],
+        )],
+    )
+    match = compare_evidence(store, [evidence])["items"][0]["matches"][0]
+    assert match["shared_genes"] == 2
+    assert match["gene_deltas"]["gene"] == ["A", "C1ORF112"]
+    assert match["metrics"]["cellgemma"]["rmse"] == 0.0
+
+    # Mixed-case vector genes (without a controls pack) must also match uppercased MeasuredProfile genes.
+    mixed_store = RunStore(tmp_path / "run-mixed")
+    mixed_store.init(RunManifest(
+        schema_version="1.0", run_id="mixed", dataset="tahoe", asset_repo_id="mock/test",
+        perturbations=[spec],
+    ))
+    rel2 = mixed_store.save_vectors(
+        spec.item_id, ["A", "C1orf112", "B"], control, control, prediction, prediction - control,
+    )
+    mixed_store.append_result(ScreenResultRecord(
+        item_id=spec.item_id, label=spec.label, modality="small_molecule", status="ok",
+        dataset="tahoe", cell_idx=0, cell_line="A549", cell_line_id="CVCL_0023",
+        expression_scale="ln_cp1543", vector_file=rel2,
+    ))
+    match_mixed = compare_evidence(mixed_store, [evidence])["items"][0]["matches"][0]
+    assert match_mixed["shared_genes"] == 3
+    assert match_mixed["gene_deltas"]["gene"] == ["A", "C1ORF112", "B"]
+
+    # Direct _summarize_profile check for un-normalized mixed-case vector genes.
+    from cellscreen.evidence import _summarize_profile
+
+    rec = mixed_store.load_results_raw()[0]
+    direct = _summarize_profile(
+        evidence, evidence.profiles[0], "exact_condition", model_id="google/cellgemma-e4b",
+        record=rec, expression_scale="ln_cp1543", genes=["A", "C1orf112", "B"],
+        measured_genes={"A", "C1orf112"}, prediction=np.array([1.0, -1.0, -2.0]),
+        mean_shift=np.zeros(3),
+    )
+    assert direct["shared_genes"] == 2
+    assert direct["gene_deltas"]["gene"] == ["A", "C1orf112"]
+
+
+def test_render_evidence_handles_stale_and_missing_vectors_cleanly(tmp_path: Path) -> None:
+    from cellscreen.evidence import EvidencePack, MeasuredProfile, compare_evidence, render_evidence
+    from cellscreen.store import compute_file_sha256
+
+    spec1 = PerturbationSpec(
+        label="Vorinostat", modality="small_molecule", drug_name="Vorinostat",
+        smiles="CCCC", concentration="0.1 uM", metadata={"exposure_hours": 24},
+    )
+    spec2 = PerturbationSpec(
+        label="Trametinib", modality="small_molecule", drug_name="Trametinib",
+        smiles="CCN", concentration="0.1 uM", metadata={"exposure_hours": 24},
+    )
+    store = RunStore(tmp_path / "run")
+    store.init(RunManifest(
+        schema_version="1.0", run_id="stale", dataset="tahoe", asset_repo_id="mock/test",
+        perturbations=[spec1, spec2],
+    ))
+    ctrl = np.array([2, 2, 2], np.float32)
+    pred = np.array([3, 1, 2], np.float32)
+    for spec in (spec1, spec2):
+        rel = store.save_vectors(spec.item_id, ["A", "B", "C"], ctrl, ctrl, pred, pred - ctrl)
+        store.append_result(ScreenResultRecord(
+            item_id=spec.item_id, label=spec.label, modality="small_molecule", status="ok",
+            dataset="tahoe", cell_idx=0, cell_line="A549", cell_line_id="CVCL_0023",
+            expression_scale="ln_cp1543", vector_file=rel,
+        ))
+    pack = EvidencePack(
+        source="tahoe", release="fixture", input_sha256="0" * 64, expression_scale="ln_cp1543",
+        profiles=[
+            MeasuredProfile(
+                id="p1", compound="Vorinostat", cell_line="A549", dose=0.1, dose_unit="uM",
+                exposure_hours=24, genes=["A", "B"], delta=[1, -1],
+            ),
+            MeasuredProfile(
+                id="p2", compound="Trametinib", cell_line="A549", dose=0.1, dose_unit="uM",
+                exposure_hours=24, genes=["A", "B"], delta=[1, -1],
+            ),
+        ],
+    )
+    # Four scored matches for the second condition, three of them in the preview.
+    profile = pack.profiles[-1]
+    pack.profiles.extend(profile.model_copy(update={"id": f"extra-{i}"}) for i in range(3))
+    assert compare_evidence(store, [pack])["comparisons_scored"] == 5
+    records = store.load_results_raw()
+    manifest_sha = compute_file_sha256(store.manifest_path)
+
+    complete = render_evidence(store, records, manifest_sha)
+    assert "This preview shows 4 scored comparisons." in complete
+    for current in (records[1:], [records[0].model_copy(update={"status": "error"}), records[1]]):
+        missing = render_evidence(store, current, manifest_sha)
+        assert "This preview shows 3 scored comparisons." in missing
+        assert "1 condition(s) changed" in missing
+        assert "Vorinostat" not in missing
+
+    # Delete first vector: second item must remain visible with accurate surviving count + stale warning.
+    (store.run_dir / records[0].vector_file).unlink()
+    partial_html = render_evidence(store, records, manifest_sha)
+    assert "Trametinib" in partial_html
+    assert "Vorinostat" not in partial_html
+    assert "This preview shows 3 scored comparisons." in partial_html
+    assert "1 condition(s) changed" in partial_html
+
+    # Delete second vector too: must show refresh warning rather than stale count over empty table.
+    (store.run_dir / records[1].vector_file).unlink()
+    empty_html = render_evidence(store, records, manifest_sha)
+    assert "Measured evidence needs refreshing for this run." in empty_html
+    assert "2 scored comparisons" not in empty_html
+
+
+def test_large_evidence_report_counts_only_the_verified_preview(tmp_path: Path) -> None:
+    from cellscreen.evidence import EvidencePack, MeasuredProfile, compare_evidence, render_evidence
+    from cellscreen.store import compute_file_sha256
+
+    specs = [
+        PerturbationSpec(
+            item_id=f"condition-{i}", label=f"Condition {i}", modality="small_molecule",
+            drug_name="Vorinostat", smiles="CCCC", concentration="0.1 uM",
+            metadata={"exposure_hours": 24},
+        )
+        for i in range(101)
+    ]
+    store = RunStore(tmp_path / "run")
+    store.init(RunManifest(
+        schema_version="1.0", run_id="large", dataset="tahoe", asset_repo_id="mock/test",
+        perturbations=specs,
+    ))
+    ctrl = np.array([2, 2], np.float32)
+    pred = np.array([3, 1], np.float32)
+    for spec in specs:
+        rel = store.save_vectors(spec.item_id, ["A", "B"], ctrl, ctrl, pred, pred - ctrl)
+        store.append_result(ScreenResultRecord(
+            item_id=spec.item_id, label=spec.label, modality=spec.modality, status="ok",
+            dataset="tahoe", cell_idx=0, cell_line="A549", vector_file=rel, expression_scale="ln_cp1543",
+        ))
+    pack = EvidencePack(
+        source="tahoe", release="fixture", input_sha256="0" * 64, expression_scale="ln_cp1543",
+        profiles=[MeasuredProfile(
+            id=f"p{i}", compound="Vorinostat", cell_line="A549", dose=0.1, dose_unit="uM",
+            exposure_hours=24, genes=["A", "B"], delta=[1, -1],
+        ) for i in range(4)],
+    )
+    assert compare_evidence(store, [pack])["comparisons_scored"] == 404
+    records = store.load_results_raw()
+    manifest_sha = compute_file_sha256(store.manifest_path)
+    report = render_evidence(store, records, manifest_sha)
+    assert "This preview shows 300 scored comparisons." in report
+    assert "<th>Condition 100</th>" not in report
+    partial = render_evidence(store, records[1:], manifest_sha)
+    assert "This preview shows 297 scored comparisons." in partial
+    assert "1 condition(s) changed or went missing" in partial

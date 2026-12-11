@@ -444,12 +444,13 @@ def _summarize_profile(
     }
     if status not in {"exact_condition", "unknown_exposure"}:
         return row
+    measured_upper = {gene.strip().upper() for gene in measured_genes}
     values = {gene: delta for gene, delta in zip(profile.genes, profile.delta, strict=True)
-              if delta is not None and gene in measured_genes}
-    indices = [i for i, gene in enumerate(genes) if gene in values]
+              if delta is not None and gene in measured_upper}
+    indices = [i for i, gene in enumerate(genes) if gene.strip().upper() in values]
     if not indices:
         return row
-    observed = np.array([values[genes[i]] for i in indices], dtype=np.float64)
+    observed = np.array([values[genes[i].strip().upper()] for i in indices], dtype=np.float64)
     predicted = prediction[indices]
     comparable_scale = same_scale and status == "exact_condition"
     row["shared_genes"] = len(indices)
@@ -548,9 +549,13 @@ def compare_evidence(
             item["vector_file"] = record.vector_file
             item["vector_sha256"] = valid.sha256
             genes = vectors["genes"]
-            measured_genes = set(genes)
+            measured_genes = {gene.strip().upper() for gene in genes}
             if ctrl is not None and ctrl.measured_mask is not None:
-                measured_genes = {gene for gene, flag in zip(genes, ctrl.measured_mask, strict=True) if flag}
+                measured_genes = {
+                    gene.strip().upper()
+                    for gene, flag in zip(ctrl.genes, ctrl.measured_mask, strict=True)
+                    if flag
+                }
             try:
                 dose = _resolve_spec_dose_um(spec)
                 exposure = _validate_exposure_hours(spec.metadata.get("exposure_hours"))
@@ -637,19 +642,25 @@ def _render_sidecar(
             return '<p class="mono-note">Measured evidence needs refreshing for this run.</p>'
         current = {record.item_id: record for record in records if record.status == "ok"}
         rows = []
+        stale_items = 0
+        verified_scored = 0
         for item in payload["items"][:100]:
             record = current.get(item["item_id"])
             if record is None:
+                stale_items += 1
                 continue
-            if item.get("vector_sha256") and (
-                record.vector_file != item.get("vector_file")
-                or (
-                    compute_file_sha256(store.resolve_vector_path(record.item_id, record=record))
-                ) != item["vector_sha256"]
-            ):
-                continue
+            if item.get("vector_sha256"):
+                try:
+                    live_sha = compute_file_sha256(store.resolve_vector_path(record.item_id, record=record))
+                except OSError:
+                    live_sha = None
+                if record.vector_file != item.get("vector_file") or live_sha != item["vector_sha256"]:
+                    stale_items += 1
+                    continue
             label = html.escape(str(item["label"])[:120])
             for match in item["matches"][:3]:
+                if match.get("metrics") is not None:
+                    verified_scored += 1
                 metrics = (match["metrics"] or {}).get("cellgemma", {})
                 agreement = metrics.get("direction_agreement")
                 cells = [
@@ -672,13 +683,19 @@ def _render_sidecar(
                 rows.append(f'<tr><th>{label}</th><td colspan="9">{html.escape(status)}</td></tr>')
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return '<p class="mono-note">Measured evidence could not be read. Rerun the comparison.</p>'
+    if stale_items and not rows:
+        return '<p class="mono-note">Measured evidence needs refreshing for this run.</p>'
     title = "Measured evidence" if filename == EVIDENCE_FILE else "Lab measurements"
-    count = int(payload["comparisons_scored"])
+    noun = "comparison" if verified_scored == 1 else "comparisons"
+    stale_note = (
+        f" {stale_items} condition(s) changed or went missing since this comparison ran; rerun to refresh."
+        if stale_items else ""
+    )
     return f"""
     <section class="panel">
       <h2>{title}</h2>
-      <p class="mono-note">{count} scored comparisons. Up to three per condition are shown. Open {filename} for sources,
-        baseline scores, and per-gene changes. An unknown exposure gives a descriptive comparison.</p>
+      <p class="mono-note">This preview shows {verified_scored} scored {noun}. It checks up to 100 conditions and displays up to three matches per condition. Open {filename} for sources,
+        baseline scores, and per-gene changes. An unknown exposure gives a descriptive comparison.{stale_note}</p>
       <div style="overflow-x:auto"><table><thead><tr><th>Condition</th><th>Source</th><th>Cell line</th><th>Match</th>
         <th>Dose</th><th>Exposure</th><th>Replicates</th><th>Training overlap</th><th>Shared genes</th>
         <th>Direction agreement</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>

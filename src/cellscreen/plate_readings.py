@@ -195,12 +195,14 @@ def import_plate_readings(
 def render_plate_readings(store: RunStore, plan: dict[str, Any] | None, manifest_sha256: str) -> str:
     """Render a compact assay summary only when bound to the active plate layout."""
     path = store.run_dir / PLATE_RESULTS_FILE
-    if not path.is_file():
-        return ""
     unavailable = (
         '<section class="panel"><h2>Plate results unavailable</h2>'
         '<p>Re-import the reader CSV against the current verified plate layout.</p></section>'
     )
+    if path.is_symlink():
+        return unavailable
+    if not path.is_file():
+        return ""
     try:
         result = json.loads(path.read_bytes())
         if (plan is None or result["layout_sha256"] != plan["layout_sha256"]

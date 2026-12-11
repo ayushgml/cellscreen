@@ -165,7 +165,14 @@ def _almanac_ids(
     names = {}
     if names_path is not None:
         with names_path.open(encoding="utf-8-sig", newline="") as fh:
-            for nsc, name in csv.reader(fh, delimiter="\t"):
+            for row in csv.reader(fh, delimiter="\t"):
+                if not row or not any(cell.strip() for cell in row):
+                    continue
+                if len(row) != 2:
+                    raise ValueError(f"Malformed NCI compound names row: {row!r}.")
+                nsc, name = row[0].strip(), row[1].strip()
+                if not nsc or not name:
+                    raise ValueError(f"Malformed NCI compound names row: {row!r}.")
                 names.setdefault(nsc, name)
                 aliases[compound_key(name)].add(nsc)
     ids = []
@@ -215,9 +222,11 @@ def _almanac_comparisons(
                 continue
             if row["NSC1"] not in ids and row["NSC2"] not in ids:
                 continue
-            slots = [
-                arm for arm in (1, 2) if row[f"CONCINDEX{arm}"] and int(row[f"CONCINDEX{arm}"]) > 0
-            ]
+            slots = []
+            for arm in (1, 2):
+                raw_idx = _nci_field(row[f"CONCINDEX{arm}"])
+                if raw_idx is not None and int(raw_idx) > 0:
+                    slots.append(arm)
             measured_ids = [row[f"NSC{arm}"] for arm in slots]
             if (not slots or len(set(measured_ids)) != len(slots)
                     or any(nsc not in ids for nsc in measured_ids)):

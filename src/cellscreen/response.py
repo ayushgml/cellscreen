@@ -178,9 +178,20 @@ def _read_gdsc(
             seen_plates.add(plate)
             blank: dict[str, float] = {}
             control: dict[str, float] = {}
+            ambiguous_blanks: set[str] = set()
+            ambiguous_controls: set[str] = set()
             treatments: dict[str, tuple[str, float, float]] = {}
             ambiguous_wells = set()
+            plate_meta = (
+                line, model_id, cosmic, first["ASSAY"], first["DURATION"],
+            )
             for row in (first, *group):
+                row_meta = (
+                    row["CELL_LINE_NAME"], row["SANGER_MODEL_ID"], row["COSMIC_ID"],
+                    row["ASSAY"], row["DURATION"],
+                )
+                if row_meta != plate_meta:
+                    raise ValueError(f"Conflicting metadata within GDSC plate {plate}.")
                 tag = row["TAG"]
                 selected = row["DRUG_ID"] in compounds and _SINGLE_TREATMENT.fullmatch(tag)
                 if not selected and tag not in {"B", "NC-1"}:
@@ -190,8 +201,12 @@ def _read_gdsc(
                     continue
                 position = row["POSITION"]
                 if tag == "B":
+                    if position in blank and blank[position] != value:
+                        ambiguous_blanks.add(position)
                     blank[position] = value
                 elif tag == "NC-1":
+                    if position in control and control[position] != value:
+                        ambiguous_controls.add(position)
                     control[position] = value
                 else:
                     dose = _number(row["CONC"])
@@ -202,11 +217,13 @@ def _read_gdsc(
                         treatments[position] = treatment
             if not treatments:
                 continue
-            if not blank or not control or set(blank) & set(control):
+            valid_blank = {pos: val for pos, val in blank.items() if pos not in ambiguous_blanks}
+            valid_control = {pos: val for pos, val in control.items() if pos not in ambiguous_controls}
+            if not valid_blank or not valid_control or set(blank) & set(control):
                 rejected_plates += 1
                 continue
-            low = median(blank.values())
-            span = median(control.values()) - low
+            low = median(valid_blank.values())
+            span = median(valid_control.values()) - low
             if span <= 0:
                 rejected_plates += 1
                 continue

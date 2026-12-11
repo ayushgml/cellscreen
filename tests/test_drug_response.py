@@ -103,3 +103,38 @@ def test_response_pairs_points_with_depmap_and_keeps_assays_distinct(tmp_path):
     assert completed.exit_code == 0, completed.output
     assert "1 measured curves with 2 observed dose points" in completed.output
     assert "trametinib" in output.read_text()
+
+
+def test_gdsc_rejects_conflicting_plate_metadata_and_ambiguous_control_wells(tmp_path):
+    models = _csv(tmp_path, "Model.csv", (
+        "ModelID,CellLineName,RRID,SangerModelID,COSMICID,OncotreeLineage\n"
+        "ACH-000681,A549,CVCL_0023,SIDM00903,905949,Lung\n"
+    ))
+    compounds = _csv(tmp_path, "compounds.csv", "DRUG_ID,DRUG_NAME\n34,Trametinib\n")
+    mixed_meta = _csv(tmp_path, "gdsc_mixed.csv", (
+        "BARCODE,SCAN_ID,SANGER_MODEL_ID,COSMIC_ID,CELL_LINE_NAME,ASSAY,DURATION,"
+        "POSITION,TAG,DRUG_ID,CONC,INTENSITY\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,3,1,NC-1,NA,NA,110\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,4,2,B,NA,NA,10\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,3,3,L1-D1-S,34,1,60\n"
+    ))
+    with pytest.raises(ValueError, match="Conflicting metadata within GDSC plate"):
+        compare_responses(
+            ["trametinib"], depmap=DepMapInput(models, "24Q4"),
+            gdsc=GdscInput(mixed_meta, compounds, "8.4"),
+        )
+
+    ambiguous_ctrl = _csv(tmp_path, "gdsc_ambiguous_ctrl.csv", (
+        "BARCODE,SCAN_ID,SANGER_MODEL_ID,COSMIC_ID,CELL_LINE_NAME,ASSAY,DURATION,"
+        "POSITION,TAG,DRUG_ID,CONC,INTENSITY\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,3,1,NC-1,NA,NA,110\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,3,1,NC-1,NA,NA,200\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,3,2,B,NA,NA,10\n"
+        "P1,S1,SIDM00903,905949,A549,Glo,3,3,L1-D1-S,34,1,60\n"
+    ))
+    res = compare_responses(
+        ["trametinib"], depmap=DepMapInput(models, "24Q4"),
+        gdsc=GdscInput(ambiguous_ctrl, compounds, "8.4"),
+    )
+    assert res["curves"] == []
+    assert res["gdsc_plates_without_valid_controls"] == 1
